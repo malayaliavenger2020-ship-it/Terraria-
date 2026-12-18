@@ -62,6 +62,29 @@ jobs:
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
 
+      - name: Restore google-services.json (for Firebase & Google Sign-In)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -f app/google-services.json ]; then
+            echo "Found app/google-services.json in repository."
+          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            TRIMMED="$(printf '%s' "$GOOGLE_SERVICES_JSON" | sed 's/^[[:space:]]*//')"
+            if printf '%s' "$TRIMMED" | grep -q '^{'; then
+              printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            else
+              printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '[:space:]' | base64 -d > app/google-services.json
+            fi
+            echo "Restored app/google-services.json from GitHub Secret."
+          else
+            echo "::warning::app/google-services.json is missing. APK will compile, but Firebase Auth/Firestore require adding GOOGLE_SERVICES_JSON secret or committing app/google-services.json."
+            {
+              echo "### ⚠️ Firebase Configuration Missing"
+              echo "This APK was built **without** \`app/google-services.json\`."
+              echo "To enable Google Sign-In and Firestore on your phones, copy \`app/google-services.json\` into a GitHub repository secret named \`GOOGLE_SERVICES_JSON\` (or add the file at \`app/google-services.json\` in your repo) and re-run this workflow."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
