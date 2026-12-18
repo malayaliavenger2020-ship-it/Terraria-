@@ -1,0 +1,6 @@
+{
+  "name": "Terraria Cloud Host",
+  "description": "Cloud-synchronized multiplayer hosting coordinator, chunked world vault, and ARM64 feasibility lab for Terraria Mobile 1.4.6.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

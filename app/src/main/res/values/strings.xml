@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">Terraria Cloud Host</string>
+    <string name="auth_tagline">Cloud-synchronized world vault, distributed host lock, and ARM64 feasibility lab for Terraria Mobile 1.4.6.</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_signing_in">Signing in…</string>
+    <string name="auth_device_targets">HONOR X7c 5G  •  OPPO A16</string>
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_versions">Versions</string>
+    <string name="nav_arm64">ARM64 Lab</string>
+    <string name="nav_network">Network</string>
+    <string name="action_start_hosting">Start Hosting</string>
+    <string name="action_stop_and_save">Stop &amp; Save</string>
+    <string name="action_join_friend">Join Friend</string>
+    <string name="action_import_world">Import .wld</string>
+    <string name="action_export_world">Export .wld</string>
+    <string name="action_run_diagnostics">Run ARM64 Diagnostics</string>
+    <string name="action_probe_port">Probe Port 7777</string>
+    <string name="action_launch_terraria">Launch Terraria</string>
+    <string name="action_resume_upload">Resume Upload</string>
+    <string name="action_copy_endpoint">Copy IP:Port</string>
+    <string name="action_sign_out">Sign Out</string>
+    <string name="notification_channel_host">Host Session &amp; Cloud Sync</string>
+    <string name="notification_channel_desc">Keeps your distributed host lock heartbeat active and reports cloud save progress.</string>
+    <string name="empty_worlds_title">No Shared World Yet</string>
+    <string name="empty_worlds_subtitle">Create a new cloud-locked world room or enter your friend\'s 8-character invite code.</string>
+</resources>

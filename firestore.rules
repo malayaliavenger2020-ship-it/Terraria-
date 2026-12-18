@@ -1,0 +1,358 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidInviteCode(code) {
+      return code is string && code.size() >= 6 && code.size() <= 12 && code.matches('^[A-Z0-9]+$');
+    }
+
+    function isValidSha256(hash) {
+      return hash is string && hash.size() == 64 && hash.matches('^[a-fA-F0-9]{64}$');
+    }
+
+    function isBoundedUidList(list) {
+      return list is list && list.size() >= 1 && list.size() <= 16 && list[0] is string;
+    }
+
+    function isWorldMember(worldId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/worlds/$(worldId)) &&
+        request.auth.uid in get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids;
+    }
+
+    // --- Entity Validation Helpers ---
+    function isValidInvite(data) {
+      return isValidInviteCode(data.inviteCode) &&
+        isValidId(data.worldId) &&
+        data.worldName is string && data.worldName.size() >= 2 && data.worldName.size() <= 60 &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidWorld(data) {
+      return data.name is string && data.name.size() >= 2 && data.name.size() <= 60 &&
+        isValidInviteCode(data.inviteCode) &&
+        data.terrariaVersion is string && data.terrariaVersion.size() >= 3 && data.terrariaVersion.size() <= 16 &&
+        data.worldSize in ['SMALL', 'MEDIUM', 'LARGE'] &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        isBoundedUidList(data.memberUids) &&
+        (!('activeVersionId' in data) || data.activeVersionId == null || (data.activeVersionId is string && data.activeVersionId.size() <= 128)) &&
+        data.activeVersionNumber is int && data.activeVersionNumber >= 0 &&
+        (!('activeRawSizeBytes' in data) || data.activeRawSizeBytes == null || (data.activeRawSizeBytes is int && data.activeRawSizeBytes >= 0)) &&
+        (!('activeCompressedSizeBytes' in data) || data.activeCompressedSizeBytes == null || (data.activeCompressedSizeBytes is int && data.activeCompressedSizeBytes >= 0)) &&
+        (!('activeRawSha256' in data) || data.activeRawSha256 == null || data.activeRawSha256 == '' || isValidSha256(data.activeRawSha256)) &&
+        data.retentionLimit is int && data.retentionLimit >= 2 && data.retentionLimit <= 10 &&
+        data.idleTimeoutSeconds is int && data.idleTimeoutSeconds >= 60 && data.idleTimeoutSeconds <= 3600 &&
+        (!('lastSavedByDevice' in data) || data.lastSavedByDevice == null || (data.lastSavedByDevice is string && data.lastSavedByDevice.size() <= 80)) &&
+        (!('lastSavedAt' in data) || data.lastSavedAt == null || (data.lastSavedAt is timestamp && data.lastSavedAt <= request.time)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMember(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.deviceModel is string && data.deviceModel.size() >= 1 && data.deviceModel.size() <= 80 &&
+        data.ramTotalMb is int && data.ramTotalMb >= 0 && data.ramTotalMb <= 262144 &&
+        data.ramAvailableMb is int && data.ramAvailableMb >= 0 && data.ramAvailableMb <= 262144 &&
+        data.abi is string && data.abi.size() >= 1 && data.abi.size() <= 40 &&
+        data.connectionState in ['ONLINE', 'HOSTING', 'JOINED', 'DISCONNECTED', 'OFFLINE'] &&
+        isBoundedUidList(data.memberUids) &&
+        data.lastSeenAt is timestamp && data.lastSeenAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidHostLock(data) {
+      return data.status in ['UNLOCKED', 'LOCKED'] &&
+        data.hostUid is string && data.hostUid.size() <= 128 &&
+        data.hostName is string && data.hostName.size() <= 80 &&
+        data.hostDevice is string && data.hostDevice.size() <= 80 &&
+        data.leaseId is string && data.leaseId.size() <= 128 &&
+        data.fencingToken is int && data.fencingToken >= 0 &&
+        data.endpointHost is string && data.endpointHost.size() <= 128 &&
+        data.endpointPort is int && data.endpointPort >= 1 && data.endpointPort <= 65535 &&
+        data.transportType in ['NONE', 'LAN', 'MESH_VPN', 'IPV6', 'MANUAL'] &&
+        data.connectedPlayerUids is list && data.connectedPlayerUids.size() <= 16 &&
+        (data.connectedPlayerUids.size() == 0 || data.connectedPlayerUids[0] is string) &&
+        isBoundedUidList(data.memberUids) &&
+        (!('acquiredAt' in data) || data.acquiredAt == null || (data.acquiredAt is timestamp && data.acquiredAt <= request.time)) &&
+        (!('heartbeatAt' in data) || data.heartbeatAt == null || (data.heartbeatAt is timestamp && data.heartbeatAt <= request.time)) &&
+        (!('expiresAt' in data) || data.expiresAt == null || (data.expiresAt is timestamp && data.expiresAt <= request.time + duration.value(5, 'm'))) &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidVersion(data) {
+      return data.versionNumber is int && data.versionNumber >= 1 &&
+        data.status in ['UPLOADING', 'COMMITTED', 'CORRUPTED', 'ARCHIVED'] &&
+        data.rawSizeBytes is int && data.rawSizeBytes >= 1 && data.rawSizeBytes <= 104857600 &&
+        data.compressedSizeBytes is int && data.compressedSizeBytes >= 1 && data.compressedSizeBytes <= 104857600 &&
+        data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 200 &&
+        data.chunkSizeBytes is int && data.chunkSizeBytes >= 1 && data.chunkSizeBytes <= 600000 &&
+        isValidSha256(data.rawSha256) &&
+        isValidSha256(data.compressedSha256) &&
+        data.uploadedByUid is string && data.uploadedByUid.size() >= 1 && data.uploadedByUid.size() <= 128 &&
+        data.uploadedByDevice is string && data.uploadedByDevice.size() >= 1 && data.uploadedByDevice.size() <= 80 &&
+        data.parentVersionId is string && data.parentVersionId.size() <= 128 &&
+        data.fencingToken is int && data.fencingToken >= 0 &&
+        data.notes is string && data.notes.size() <= 200 &&
+        isBoundedUidList(data.memberUids) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        (!('committedAt' in data) || data.committedAt == null || (data.committedAt is timestamp && data.committedAt <= request.time));
+    }
+
+    function isValidChunk(data) {
+      return data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 200 &&
+        data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 900000 &&
+        data.byteLength is int && data.byteLength >= 1 && data.byteLength <= 600000 &&
+        isValidSha256(data.chunkSha256) &&
+        data.uploadedByUid is string && data.uploadedByUid.size() >= 1 && data.uploadedByUid.size() <= 128 &&
+        isBoundedUidList(data.memberUids) &&
+        data.uploadedAt is timestamp && data.uploadedAt <= request.time;
+    }
+
+    // --- /invites/{inviteCode}: Exact lookup only, never listable ---
+    match /invites/{inviteCode} {
+      allow get: if isSignedIn() && isValidInviteCode(inviteCode);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidInviteCode(inviteCode) &&
+        isValidInvite(incoming()) &&
+        incoming().inviteCode == inviteCode &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().keys().hasAll(['inviteCode', 'worldId', 'worldName', 'ownerUid', 'createdAt']) &&
+        incoming().keys().hasOnly(['inviteCode', 'worldId', 'worldName', 'ownerUid', 'createdAt']);
+
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidInviteCode(inviteCode) && existing().ownerUid == request.auth.uid;
+    }
+
+    // --- /worlds/{worldId} ---
+    match /worlds/{worldId} {
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+      allow get: if isSignedIn() && isValidId(worldId) &&
+        (resource != null && request.auth.uid in existing().memberUids);
+
+      allow create: if isSignedIn() &&
+        isValidId(worldId) &&
+        isValidWorld(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        request.auth.uid in incoming().memberUids &&
+        incoming().keys().hasAll(['name', 'inviteCode', 'terrariaVersion', 'worldSize', 'ownerUid', 'memberUids', 'activeVersionNumber', 'retentionLimit', 'idleTimeoutSeconds', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['name', 'inviteCode', 'terrariaVersion', 'worldSize', 'ownerUid', 'memberUids', 'activeVersionId', 'activeVersionNumber', 'activeRawSizeBytes', 'activeCompressedSizeBytes', 'activeRawSha256', 'retentionLimit', 'idleTimeoutSeconds', 'lastSavedByDevice', 'lastSavedAt', 'createdAt', 'updatedAt']);
+
+      allow update: if isSignedIn() &&
+        isValidId(worldId) &&
+        isValidWorld(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().inviteCode == existing().inviteCode &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          // Action 1: Current member updates world settings
+          (request.auth.uid in existing().memberUids &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'terrariaVersion', 'worldSize', 'retentionLimit', 'idleTimeoutSeconds', 'updatedAt'])) ||
+          // Action 2: Current member atomically commits authoritative version pointer
+          (request.auth.uid in existing().memberUids &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['activeVersionId', 'activeVersionNumber', 'activeRawSizeBytes', 'activeCompressedSizeBytes', 'activeRawSha256', 'lastSavedByDevice', 'lastSavedAt', 'updatedAt'])) ||
+          // Action 3: Join via valid invite code (append self only, never remove members)
+          (exists(/databases/$(database)/documents/invites/$(existing().inviteCode)) &&
+            get(/databases/$(database)/documents/invites/$(existing().inviteCode)).data.worldId == worldId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
+            incoming().memberUids.hasAll(existing().memberUids) &&
+            incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+            request.auth.uid in incoming().memberUids)
+        );
+
+      allow delete: if isSignedIn() && isValidId(worldId) && existing().ownerUid == request.auth.uid;
+
+      // --- /worlds/{worldId}/members/{memberUid} ---
+      match /members/{memberUid} {
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow get: if isSignedIn() && isValidId(worldId) && isValidId(memberUid) &&
+          (request.auth.uid == memberUid || (resource != null && request.auth.uid in existing().memberUids));
+
+        allow create: if isSignedIn() &&
+          isValidId(worldId) &&
+          isValidId(memberUid) &&
+          isValidMember(incoming()) &&
+          memberUid == request.auth.uid &&
+          incoming().uid == request.auth.uid &&
+          request.auth.uid in incoming().memberUids &&
+          isWorldMember(worldId) &&
+          incoming().keys().hasAll(['uid', 'displayName', 'deviceModel', 'ramTotalMb', 'ramAvailableMb', 'abi', 'connectionState', 'memberUids', 'lastSeenAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['uid', 'displayName', 'deviceModel', 'ramTotalMb', 'ramAvailableMb', 'abi', 'connectionState', 'memberUids', 'lastSeenAt', 'updatedAt']);
+
+        allow update: if isSignedIn() &&
+          isValidId(worldId) &&
+          isValidId(memberUid) &&
+          isValidMember(incoming()) &&
+          incoming().uid == existing().uid &&
+          (
+            // Self heartbeat & telemetry update
+            (request.auth.uid == memberUid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'deviceModel', 'ramTotalMb', 'ramAvailableMb', 'abi', 'connectionState', 'memberUids', 'lastSeenAt', 'updatedAt'])) ||
+            // Sync memberUids when another friend joins the room
+            (isWorldMember(worldId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
+              incoming().memberUids == get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids)
+          );
+
+        allow delete: if isSignedIn() && isValidId(worldId) && isValidId(memberUid) && request.auth.uid == memberUid;
+      }
+
+      // --- /worlds/{worldId}/session/{lockId} (Singleton docId: 'lock') ---
+      match /session/{lockId} {
+        allow list: if false;
+        allow get: if isSignedIn() && isValidId(worldId) && lockId == 'lock' &&
+          (isWorldMember(worldId) || (resource != null && request.auth.uid in existing().memberUids));
+
+        allow create: if isSignedIn() &&
+          isValidId(worldId) &&
+          lockId == 'lock' &&
+          isValidHostLock(incoming()) &&
+          incoming().status == 'UNLOCKED' &&
+          incoming().hostUid == '' &&
+          incoming().fencingToken == 0 &&
+          isWorldMember(worldId) &&
+          incoming().keys().hasAll(['status', 'hostUid', 'hostName', 'hostDevice', 'leaseId', 'fencingToken', 'endpointHost', 'endpointPort', 'transportType', 'connectedPlayerUids', 'memberUids', 'updatedAt']) &&
+          incoming().keys().hasOnly(['status', 'hostUid', 'hostName', 'hostDevice', 'leaseId', 'fencingToken', 'endpointHost', 'endpointPort', 'transportType', 'connectedPlayerUids', 'memberUids', 'acquiredAt', 'heartbeatAt', 'expiresAt', 'updatedAt']);
+
+        allow update: if isSignedIn() &&
+          isValidId(worldId) &&
+          lockId == 'lock' &&
+          isValidHostLock(incoming()) &&
+          isWorldMember(worldId) &&
+          (
+            // Action 1: Acquire lock (must be UNLOCKED or lease expired)
+            ((existing().status == 'UNLOCKED' || (existing().expiresAt is timestamp && existing().expiresAt < request.time)) &&
+              incoming().status == 'LOCKED' &&
+              incoming().hostUid == request.auth.uid &&
+              incoming().leaseId.size() >= 8 &&
+              incoming().fencingToken == existing().fencingToken + 1 &&
+              incoming().expiresAt is timestamp &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'hostUid', 'hostName', 'hostDevice', 'leaseId', 'fencingToken', 'endpointHost', 'endpointPort', 'transportType', 'connectedPlayerUids', 'memberUids', 'acquiredAt', 'heartbeatAt', 'expiresAt', 'updatedAt'])) ||
+            // Action 2: Active host renews heartbeat or updates reachable endpoint / players
+            (existing().status == 'LOCKED' &&
+              existing().hostUid == request.auth.uid &&
+              incoming().status == 'LOCKED' &&
+              incoming().hostUid == existing().hostUid &&
+              incoming().leaseId == existing().leaseId &&
+              incoming().fencingToken == existing().fencingToken &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['endpointHost', 'endpointPort', 'transportType', 'connectedPlayerUids', 'heartbeatAt', 'expiresAt', 'updatedAt'])) ||
+            // Action 3: Clean release by host OR stale expired release by member
+            (existing().status == 'LOCKED' &&
+              (existing().hostUid == request.auth.uid || (existing().expiresAt is timestamp && existing().expiresAt < request.time)) &&
+              incoming().status == 'UNLOCKED' &&
+              incoming().hostUid == '' &&
+              incoming().leaseId == '' &&
+              incoming().fencingToken == existing().fencingToken &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'hostUid', 'hostName', 'hostDevice', 'leaseId', 'endpointHost', 'endpointPort', 'transportType', 'connectedPlayerUids', 'heartbeatAt', 'expiresAt', 'updatedAt'])) ||
+            // Action 4: Sync memberUids when a friend joins
+            (incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
+              incoming().memberUids == get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids)
+          );
+
+        allow delete: if false;
+      }
+
+      // --- /worlds/{worldId}/versions/{versionId} ---
+      match /versions/{versionId} {
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+        allow get: if isSignedIn() && isValidId(worldId) && isValidId(versionId) &&
+          (isWorldMember(worldId) || (resource != null && request.auth.uid in existing().memberUids));
+
+        allow create: if isSignedIn() &&
+          isValidId(worldId) &&
+          isValidId(versionId) &&
+          isValidVersion(incoming()) &&
+          incoming().uploadedByUid == request.auth.uid &&
+          incoming().status == 'UPLOADING' &&
+          isWorldMember(worldId) &&
+          incoming().keys().hasAll(['versionNumber', 'status', 'rawSizeBytes', 'compressedSizeBytes', 'chunkCount', 'chunkSizeBytes', 'rawSha256', 'compressedSha256', 'uploadedByUid', 'uploadedByDevice', 'parentVersionId', 'fencingToken', 'notes', 'memberUids', 'createdAt']) &&
+          incoming().keys().hasOnly(['versionNumber', 'status', 'rawSizeBytes', 'compressedSizeBytes', 'chunkCount', 'chunkSizeBytes', 'rawSha256', 'compressedSha256', 'uploadedByUid', 'uploadedByDevice', 'parentVersionId', 'fencingToken', 'notes', 'memberUids', 'createdAt', 'committedAt']);
+
+        allow update: if isSignedIn() &&
+          isValidId(worldId) &&
+          isValidId(versionId) &&
+          isValidVersion(incoming()) &&
+          incoming().uploadedByUid == existing().uploadedByUid &&
+          incoming().rawSha256 == existing().rawSha256 &&
+          incoming().compressedSha256 == existing().compressedSha256 &&
+          incoming().chunkCount == existing().chunkCount &&
+          incoming().createdAt == existing().createdAt &&
+          isWorldMember(worldId) &&
+          (
+            // Transition UPLOADING -> COMMITTED or CORRUPTED (uploader only)
+            (existing().status == 'UPLOADING' &&
+              existing().uploadedByUid == request.auth.uid &&
+              incoming().status in ['COMMITTED', 'CORRUPTED'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'committedAt'])) ||
+            // Terminal archive transition COMMITTED -> ARCHIVED
+            (existing().status == 'COMMITTED' &&
+              incoming().status == 'ARCHIVED' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status'])) ||
+            // Sync denormalized memberUids
+            (incoming().diff(existing()).affectedKeys().hasOnly(['memberUids']) &&
+              incoming().memberUids == get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids)
+          );
+
+        allow delete: if isSignedIn() && isValidId(worldId) && isValidId(versionId) && isWorldMember(worldId) &&
+          existing().status in ['UPLOADING', 'CORRUPTED', 'ARCHIVED'];
+
+        // --- /worlds/{worldId}/versions/{versionId}/chunks/{chunkId} ---
+        match /chunks/{chunkId} {
+          allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+          allow get: if isSignedIn() && isValidId(worldId) && isValidId(versionId) && isValidId(chunkId) &&
+            (isWorldMember(worldId) || (resource != null && request.auth.uid in existing().memberUids));
+
+          allow create: if isSignedIn() &&
+            isValidId(worldId) &&
+            isValidId(versionId) &&
+            isValidId(chunkId) &&
+            isValidChunk(incoming()) &&
+            incoming().uploadedByUid == request.auth.uid &&
+            isWorldMember(worldId) &&
+            incoming().keys().hasAll(['chunkIndex', 'payload', 'byteLength', 'chunkSha256', 'uploadedByUid', 'memberUids', 'uploadedAt']) &&
+            incoming().keys().hasOnly(['chunkIndex', 'payload', 'byteLength', 'chunkSha256', 'uploadedByUid', 'memberUids', 'uploadedAt']);
+
+          allow update: if isSignedIn() &&
+            isValidId(worldId) &&
+            isValidId(versionId) &&
+            isValidId(chunkId) &&
+            isValidChunk(incoming()) &&
+            incoming().payload == existing().payload &&
+            incoming().chunkSha256 == existing().chunkSha256 &&
+            incoming().uploadedByUid == existing().uploadedByUid &&
+            incoming().uploadedAt == existing().uploadedAt &&
+            isWorldMember(worldId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids']) &&
+            incoming().memberUids == get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids;
+
+          allow delete: if isSignedIn() && isValidId(worldId) && isValidId(versionId) && isValidId(chunkId) && isWorldMember(worldId);
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,148 @@
+{
+  "entities": {
+    "InviteCode": {
+      "title": "InviteCode",
+      "description": "Direct lookup mapping a short secret invite code to a shared world without exposing room listing.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "description": "6-12 character uppercase alphanumeric invite code." },
+        "worldId": { "type": "string", "description": "Target shared world document ID." },
+        "worldName": { "type": "string", "description": "Display name of the shared world." },
+        "ownerUid": { "type": "string", "description": "UID of the world creator." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written with FieldValue.serverTimestamp()." }
+      },
+      "required": ["inviteCode", "worldId", "worldName", "ownerUid", "createdAt"]
+    },
+    "SharedWorld": {
+      "title": "SharedWorld",
+      "description": "Authoritative metadata for a shared Terraria Mobile 1.4.6 world room.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Human-readable world name (2-60 chars)." },
+        "inviteCode": { "type": "string", "description": "Secret join code matching /invites/{inviteCode}." },
+        "terrariaVersion": { "type": "string", "description": "Target Terraria Mobile version (e.g., 1.4.6)." },
+        "worldSize": { "type": "string", "enum": ["SMALL", "MEDIUM", "LARGE"] },
+        "ownerUid": { "type": "string", "description": "Immutable creator UID." },
+        "memberUids": { "type": "array", "description": "Bounded list of member UIDs (max 16) for zero-trust access." },
+        "activeVersionId": { "type": "string", "description": "Document ID of the authoritative committed version." },
+        "activeVersionNumber": { "type": "integer", "description": "Monotonic integer version number." },
+        "activeRawSizeBytes": { "type": "integer", "description": "Uncompressed .wld byte count." },
+        "activeCompressedSizeBytes": { "type": "integer", "description": "Gzip compressed byte count." },
+        "activeRawSha256": { "type": "string", "description": "64-char SHA-256 hex digest of authoritative raw .wld file." },
+        "retentionLimit": { "type": "integer", "description": "Number of backups to keep (2-10)." },
+        "idleTimeoutSeconds": { "type": "integer", "description": "Idle disconnect countdown before safe save gate (60-3600)." },
+        "lastSavedByDevice": { "type": "string", "description": "Device model that saved the active version." },
+        "lastSavedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last authoritative save." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written on update." }
+      },
+      "required": ["name", "inviteCode", "terrariaVersion", "worldSize", "ownerUid", "memberUids", "activeVersionNumber", "retentionLimit", "idleTimeoutSeconds", "createdAt", "updatedAt"]
+    },
+    "WorldMember": {
+      "title": "WorldMember",
+      "description": "Device telemetry and live presence for a player in a shared world.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Member Firebase Auth UID." },
+        "displayName": { "type": "string", "description": "Google account display name." },
+        "deviceModel": { "type": "string", "description": "Actual Android device model (e.g., HONOR X7c 5G, OPPO A16)." },
+        "ramTotalMb": { "type": "integer", "description": "Total device RAM in MiB." },
+        "ramAvailableMb": { "type": "integer", "description": "Available device RAM in MiB." },
+        "abi": { "type": "string", "description": "Primary CPU ABI (e.g., arm64-v8a)." },
+        "connectionState": { "type": "string", "enum": ["ONLINE", "HOSTING", "JOINED", "DISCONNECTED", "OFFLINE"] },
+        "memberUids": { "type": "array", "description": "Denormalized member UIDs matching parent world." },
+        "lastSeenAt": { "type": "string", "format": "date-time", "description": "Server timestamp heartbeat." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written on update." }
+      },
+      "required": ["uid", "displayName", "deviceModel", "ramTotalMb", "ramAvailableMb", "abi", "connectionState", "memberUids", "lastSeenAt", "updatedAt"]
+    },
+    "HostLock": {
+      "title": "HostLock",
+      "description": "Single authoritative distributed host lease lock with fencing token preventing simultaneous hosts.",
+      "type": "object",
+      "properties": {
+        "status": { "type": "string", "enum": ["UNLOCKED", "LOCKED"] },
+        "hostUid": { "type": "string", "description": "Current lock holder UID or empty string when unlocked." },
+        "hostName": { "type": "string", "description": "Display name of active host." },
+        "hostDevice": { "type": "string", "description": "Device model of active host." },
+        "leaseId": { "type": "string", "description": "Unique UUID for active lease session." },
+        "fencingToken": { "type": "integer", "description": "Monotonically increasing integer preventing stale commits." },
+        "endpointHost": { "type": "string", "description": "Reachable LAN, Mesh VPN, IPv6, or manual endpoint IP." },
+        "endpointPort": { "type": "integer", "description": "Server port (default 7777)." },
+        "transportType": { "type": "string", "enum": ["NONE", "LAN", "MESH_VPN", "IPV6", "MANUAL"] },
+        "connectedPlayerUids": { "type": "array", "description": "Bounded list of player UIDs reported connected to host." },
+        "memberUids": { "type": "array", "description": "Denormalized member UIDs matching parent world." },
+        "acquiredAt": { "type": "string", "format": "date-time", "description": "Server timestamp when lease started." },
+        "heartbeatAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest heartbeat." },
+        "expiresAt": { "type": "string", "format": "date-time", "description": "Future lease expiration timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest change." }
+      },
+      "required": ["status", "hostUid", "hostName", "hostDevice", "leaseId", "fencingToken", "endpointHost", "endpointPort", "transportType", "connectedPlayerUids", "memberUids", "updatedAt"]
+    },
+    "WorldVersion": {
+      "title": "WorldVersion",
+      "description": "Immutable manifest for a Gzip-compressed chunked world snapshot.",
+      "type": "object",
+      "properties": {
+        "versionNumber": { "type": "integer", "description": "Sequential version number." },
+        "status": { "type": "string", "enum": ["UPLOADING", "COMMITTED", "CORRUPTED", "ARCHIVED"] },
+        "rawSizeBytes": { "type": "integer", "description": "Original .wld file size in bytes." },
+        "compressedSizeBytes": { "type": "integer", "description": "Gzip compressed payload size in bytes." },
+        "chunkCount": { "type": "integer", "description": "Total number of chunks (1-200)." },
+        "chunkSizeBytes": { "type": "integer", "description": "Nominal chunk raw size in bytes (max 600000)." },
+        "rawSha256": { "type": "string", "description": "64-char SHA-256 hex digest of original .wld file." },
+        "compressedSha256": { "type": "string", "description": "64-char SHA-256 hex digest of compressed stream." },
+        "uploadedByUid": { "type": "string", "description": "UID of uploader." },
+        "uploadedByDevice": { "type": "string", "description": "Device model of uploader." },
+        "parentVersionId": { "type": "string", "description": "Previous authoritative version ID or empty." },
+        "fencingToken": { "type": "integer", "description": "Fencing token held during upload." },
+        "notes": { "type": "string", "description": "Short save note (max 200 chars)." },
+        "memberUids": { "type": "array", "description": "Denormalized member UIDs matching parent world." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of upload start." },
+        "committedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of atomic commit." }
+      },
+      "required": ["versionNumber", "status", "rawSizeBytes", "compressedSizeBytes", "chunkCount", "chunkSizeBytes", "rawSha256", "compressedSha256", "uploadedByUid", "uploadedByDevice", "parentVersionId", "fencingToken", "notes", "memberUids", "createdAt"]
+    },
+    "WorldChunk": {
+      "title": "WorldChunk",
+      "description": "Single Base64-encoded slice of a Gzip-compressed Terraria world file.",
+      "type": "object",
+      "properties": {
+        "chunkIndex": { "type": "integer", "description": "Zero-based slice index." },
+        "payload": { "type": "string", "description": "Base64-encoded bytes (max 900000 chars)." },
+        "byteLength": { "type": "integer", "description": "Decoded slice byte count." },
+        "chunkSha256": { "type": "string", "description": "64-char SHA-256 hex digest of decoded slice." },
+        "uploadedByUid": { "type": "string", "description": "UID of uploader." },
+        "memberUids": { "type": "array", "description": "Denormalized member UIDs matching parent world." },
+        "uploadedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written on upload." }
+      },
+      "required": ["chunkIndex", "payload", "byteLength", "chunkSha256", "uploadedByUid", "memberUids", "uploadedAt"]
+    }
+  },
+  "firestore": {
+    "/invites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/InviteCode" },
+      "description": "Single-document invite lookup for joining a shared world."
+    },
+    "/worlds/{worldId}": {
+      "schema": { "$ref": "#/entities/SharedWorld" },
+      "description": "Shared Terraria Mobile 1.4.6 world room."
+    },
+    "/worlds/{worldId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/WorldMember" },
+      "description": "Live device telemetry and presence per member."
+    },
+    "/worlds/{worldId}/session/{lockId}": {
+      "schema": { "$ref": "#/entities/HostLock" },
+      "description": "Singleton distributed host lock (doc ID: lock)."
+    },
+    "/worlds/{worldId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/WorldVersion" },
+      "description": "Immutable chunked world version manifests."
+    },
+    "/worlds/{worldId}/versions/{versionId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/WorldChunk" },
+      "description": "Base64 slices of compressed world payloads."
+    }
+  }
+}
