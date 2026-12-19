@@ -4,6 +4,12 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      export_keystore:
+        description: "One-time export of debug.keystore.base64.txt (delete artifact after saving DEBUG_KEYSTORE_BASE64)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build-debug-apk:
@@ -99,3 +105,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Export debug.keystore.base64 (opt-in one-time setup)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.export_keystore == true }}
+        run: |
+          base64 < debug.keystore | tr -d '[:space:]' > debug.keystore.base64.txt
+          {
+            echo "### One-Time Keystore Export"
+            echo "Download the \`debug-keystore-base64\` artifact, copy the single-line text inside \`debug.keystore.base64.txt\`, and save it as GitHub repository secret **\`DEBUG_KEYSTORE_BASE64\`**."
+            echo "Then register the **SHA1** fingerprint above in Firebase Console once, and delete the \`debug-keystore-base64\` artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload debug.keystore.base64 artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.export_keystore == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-keystore-base64
+          path: debug.keystore.base64.txt
+          if-no-files-found: error
+          retention-days: 1
