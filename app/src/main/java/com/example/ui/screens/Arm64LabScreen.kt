@@ -3,6 +3,8 @@ package com.example.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -139,11 +141,15 @@ fun Arm64LabScreen(
                                 }
                                 context.startActivity(intent)
                             } catch (_: Exception) {
-                                val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                    data = Uri.fromParts("package", context.packageName, null)
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                try {
+                                    val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                        data = Uri.fromParts("package", context.packageName, null)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    context.startActivity(fallback)
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "Open system Settings → Apps → Battery to disable optimization.", Toast.LENGTH_LONG).show()
                                 }
-                                context.startActivity(fallback)
                             }
                         },
                         border = BorderStroke(1.dp, ObsidianBorder),
@@ -174,7 +180,7 @@ fun Arm64LabScreen(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = "• Official Linux dedicated server is x86_64 (.NET/Mono) — native ARM64 Android APK execution is blocked by architecture and W^X / Play DCL policy.\n" +
-                        "• Both HONOR X7c 5G (8 GB RAM, Snapdragon 4 Gen 2) and OPPO A16 (3–4 GB RAM, Helio G35) can run this coordinator app and acquire the host lock unrestricted.\n" +
+                        "• All Android phones (ARM64, ARMv7, or x86_64; 3 GB–16 GB+ RAM) can run this coordinator app and acquire the host lock unrestricted.\n" +
                         "• External Termux + proot-distro (Debian) + Box64 testing must verify memory pressure and 1.4.6 GameNetworkingSockets crossplay libs on actual phones.\n" +
                         "• No server uptime or multiplayer player counts are fabricated inside this app.",
                     style = MaterialTheme.typography.bodySmall,
@@ -202,8 +208,8 @@ private fun MetricBox(
         Column(modifier = Modifier.padding(12.dp)) {
             Text(label, style = MaterialTheme.typography.labelSmall, color = SlateDim)
             Spacer(modifier = Modifier.height(4.dp))
-            Text(value, style = MaterialTheme.typography.titleMedium, color = CrispIce, maxLines = 1)
-            Text(sub, style = MaterialTheme.typography.labelSmall, color = MutedSteel, maxLines = 1)
+            Text(value, style = MaterialTheme.typography.titleMedium, color = CrispIce, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(sub, style = MaterialTheme.typography.labelSmall, color = MutedSteel, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

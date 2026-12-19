@@ -147,10 +147,16 @@ class WorldDashboardViewModel(
     private val _cloudSyncStatus = MutableStateFlow(CloudSyncStatus.NO_WORLD_FILE)
     val cloudSyncStatus: StateFlow<CloudSyncStatus> = _cloudSyncStatus.asStateFlow()
 
-    private val _arm64Report = MutableStateFlow(Arm64FeasibilityProbe.run(appContext))
+    private val _arm64Report = MutableStateFlow(
+        Arm64Report(
+            telemetry = DeviceTelemetryCollector.collect(appContext),
+            checks = emptyList(),
+            scannedAtMs = 0L
+        )
+    )
     val arm64Report: StateFlow<Arm64Report> = _arm64Report.asStateFlow()
 
-    private val _localEndpoints = MutableStateFlow(NetworkTransportProbe.discoverLocalEndpoints(appContext))
+    private val _localEndpoints = MutableStateFlow<List<NetworkEndpoint>>(emptyList())
     val localEndpoints: StateFlow<List<NetworkEndpoint>> = _localEndpoints.asStateFlow()
 
     private val _manualEndpointHost = MutableStateFlow("")
@@ -188,6 +194,7 @@ class WorldDashboardViewModel(
 
     init {
         startClockLoop()
+        refreshDiagnostics()
         viewModelScope.launch {
             worldsState.collect { state ->
                 if (state is UiState.Success) {
@@ -299,10 +306,14 @@ class WorldDashboardViewModel(
     }
 
     fun refreshDiagnostics() {
-        _arm64Report.value = Arm64FeasibilityProbe.run(appContext)
-        _localEndpoints.value = NetworkTransportProbe.discoverLocalEndpoints(appContext)
-        if (_selectedEndpointId.value == null) {
-            _selectedEndpointId.value = _localEndpoints.value.firstOrNull()?.id
+        viewModelScope.launch(Dispatchers.IO) {
+            val report = Arm64FeasibilityProbe.run(appContext)
+            val endpoints = NetworkTransportProbe.discoverLocalEndpoints(appContext)
+            _arm64Report.value = report
+            _localEndpoints.value = endpoints
+            if (_selectedEndpointId.value == null) {
+                _selectedEndpointId.value = endpoints.firstOrNull()?.id
+            }
         }
     }
 
@@ -365,10 +376,26 @@ class WorldDashboardViewModel(
             _cloudSyncStatus.value = CloudSyncStatus.UPLOADING
             val readResult = withContext(Dispatchers.IO) {
                 try {
-                    val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: error("Could not open selected file.")
+                    val bytes = appContext.contentResolver.openInputStream(uri)?.use { input ->
+                        val maxBytes = WorldChunkEngine.MAX_RAW_WORLD_BYTES
+                        val buf = ByteArray(16_384)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            total += read
+                            require(total <= maxBytes) {
+                                "Selected file exceeds the 100 MB cloud backup limit."
+                            }
+                            out.write(buf, 0, read)
+                        }
+                        out.toByteArray()
+                    } ?: error("Could not open selected file.")
                     val header = WorldChunkEngine.inspectTerrariaHeader(bytes)
                     Result.success(bytes to header)
+                } catch (_: OutOfMemoryError) {
+                    Result.failure(IllegalStateException("Not enough free RAM to load this world file. Close other apps and try again."))
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
@@ -437,11 +464,18 @@ class WorldDashboardViewModel(
         }
         viewModelScope.launch {
             _isBusy.value = true
-            refreshDiagnostics()
-            val telemetry = DeviceTelemetryCollector.collect(appContext)
+            val (report, endpoints) = withContext(Dispatchers.IO) {
+                Arm64FeasibilityProbe.run(appContext) to NetworkTransportProbe.discoverLocalEndpoints(appContext)
+            }
+            _arm64Report.value = report
+            _localEndpoints.value = endpoints
+            if (_selectedEndpointId.value == null) {
+                _selectedEndpointId.value = endpoints.firstOrNull()?.id
+            }
+            val telemetry = report.telemetry
             val (hostIp, hostPort, transport) = chosenHostEndpoint()
 
-            // Unrestricted hosting on BOTH HONOR X7c 5G and OPPO A16
+            // Unrestricted hosting on every Android device
             val lockRes = repository.acquireHostLock(
                 world = world,
                 deviceModel = telemetry.displayDeviceName,

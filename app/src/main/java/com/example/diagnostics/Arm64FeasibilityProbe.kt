@@ -23,7 +23,7 @@ object Arm64FeasibilityProbe {
                     if (hasArm64 && !hasX86_64) {
                         append("Re-Logic's official Linux dedicated server is compiled for x86_64 and cannot execute directly on ARM64 without an x86_64 translation layer such as Box64/FEX inside PRoot.")
                     } else if (hasX86_64) {
-                        append("x86_64 ABI detected (typical of emulators). Re-verify ARM64 behavior on HONOR X7c 5G and OPPO A16 hardware.")
+                        append("x86_64 ABI detected (typical of emulators/Chromebooks). Re-verify ARM64 behavior on physical ARM64 phones.")
                     }
                 }
             ),
@@ -32,7 +32,7 @@ object Arm64FeasibilityProbe {
                 title = "Memory & Storage Headroom",
                 status = CheckStatus.INFO,
                 summary = "${t.ramAvailableMb} MB free / ${t.ramTotalMb} MB RAM  •  ${t.storageFreeMb} MB storage",
-                detail = "Both HONOR X7c 5G (8 GB RAM) and OPPO A16 (3–4 GB RAM) are permitted to host without restriction. Small worlds require less memory; playing Terraria Mobile while hosting simultaneously needs careful real-device profiling."
+                detail = "All Android phones are permitted to host without restriction regardless of RAM tier (3 GB–16 GB+). Small worlds require less memory; playing Terraria Mobile while hosting simultaneously benefits from real-device profiling."
             ),
             Arm64CheckItem(
                 id = "apk_dcl_policy",
@@ -55,14 +55,14 @@ object Arm64FeasibilityProbe {
                 status = if (t.termuxInstalled) CheckStatus.HARDWARE_TEST_REQUIRED else CheckStatus.MISSING,
                 summary = if (t.termuxInstalled) "Termux installed — manual Box64/PRoot check needed" else "Not installed",
                 detail = "If experimenting with on-device x86_64 translation, Termux + proot-distro (Debian) + Box64 + official Terraria 1.4.6 server can be benchmarked independently. Verify GameNetworkingSockets crossplay libs on device.",
-                actionPackage = DeviceTelemetryCollector.PKG_TERRARIA.takeIf { false } ?: DeviceTelemetryCollector.PKG_TERMUX
+                actionPackage = DeviceTelemetryCollector.PKG_TERMUX
             ),
             Arm64CheckItem(
                 id = "battery_survival",
                 title = "OEM Background Survival",
                 status = if (t.batteryOptimizationIgnored) CheckStatus.VERIFIED else CheckStatus.HARDWARE_TEST_REQUIRED,
                 summary = if (t.batteryOptimizationIgnored) "Unrestricted battery enabled" else "Battery optimization active",
-                detail = "MagicOS 8.0 (HONOR X7c 5G) and ColorOS 11/12 (OPPO A16) aggressively kill background services. Disabling optimization keeps the distributed host lock heartbeat alive while playing Terraria."
+                detail = "Many OEM skins (MagicOS, ColorOS, One UI, HyperOS, FuntouchOS, OxygenOS) aggressively pause background services. Disabling battery optimization keeps the distributed host lock heartbeat alive while playing Terraria."
             ),
             Arm64CheckItem(
                 id = "mesh_vpn",
@@ -80,7 +80,7 @@ object Arm64FeasibilityProbe {
                 id = "hw_verification",
                 title = "Terraria 1.4.6 Hardware Validation",
                 status = CheckStatus.HARDWARE_TEST_REQUIRED,
-                summary = "Pending physical HONOR X7c 5G + OPPO A16 test",
+                summary = "Pending physical multi-device test",
                 detail = "Required before claiming live game-server hosting: (1) lock race under dual taps, (2) .wld SAF round-trip inside Terraria Mobile 1.4.6, (3) TCP 7777 reachability, (4) Box64 tick rate & safe save shutdown."
             )
         )

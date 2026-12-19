@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -11,6 +12,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -739,7 +742,7 @@ fun MainDashboardScreen(
                                 color = CrispIce
                             )
                             Text(
-                                text = "Either HONOR X7c 5G or OPPO A16 can tap Start Hosting to acquire the atomic lock.",
+                                text = "Any Android phone can tap Start Hosting to acquire the atomic lock.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MutedSteel
                             )
@@ -901,7 +904,7 @@ fun MainDashboardScreen(
             title = { Text("Release Expired Host Lock?") },
             text = {
                 Text(
-                    "The previous host heartbeat has expired. Releasing allows either phone to acquire a new lease with an incremented fencing token."
+                    "The previous host heartbeat has expired. Releasing allows any player's phone to acquire a new lease with an incremented fencing token."
                 )
             },
             confirmButton = {
@@ -1057,6 +1060,7 @@ private fun MemberRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CreateWorldDialog(
     onDismiss: () -> Unit,
@@ -1087,8 +1091,11 @@ private fun CreateWorldDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Text("World size (both phones can host):", style = MaterialTheme.typography.bodySmall, color = MutedSteel)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("World size (any phone can host):", style = MaterialTheme.typography.bodySmall, color = MutedSteel)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     WorldSize.entries.forEach { ws ->
                         FilterChip(
                             selected = size == ws,
@@ -1154,12 +1161,21 @@ private fun JoinWorldDialog(
 fun copyToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    Toast.makeText(context, "$label copied", Toast.LENGTH_SHORT).show()
 }
 
 fun launchAppPackage(context: Context, pkg: String) {
-    val launch = context.packageManager.getLaunchIntentForPackage(pkg) ?: return
-    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    context.startActivity(launch)
+    val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+    if (launch == null) {
+        Toast.makeText(context, "App is not installed on this device.", Toast.LENGTH_SHORT).show()
+        return
+    }
+    try {
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(launch)
+    } catch (_: Exception) {
+        Toast.makeText(context, "Unable to launch app on this device.", Toast.LENGTH_SHORT).show()
+    }
 }
 
 fun launchTerraria(context: Context) {

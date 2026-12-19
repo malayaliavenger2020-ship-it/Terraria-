@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -70,6 +72,7 @@ import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.SlateDim
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NetworkSettingsScreen(
     selectedWorld: SharedWorld?,
@@ -315,7 +318,10 @@ fun NetworkSettingsScreen(
                     valueRange = 60f..600f,
                     steps = 8
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     WorldSize.entries.forEach { ws ->
                         FilterChip(
                             selected = selectedWorld.parsedSize == ws,

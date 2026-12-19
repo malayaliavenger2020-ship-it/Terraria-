@@ -38,12 +38,24 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.material3.TextButton
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,10 +90,25 @@ fun AuthScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+    val currentOnAuthSuccess by rememberUpdatedState(onAuthSuccess)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val appSha1 = remember(context) { getAppSigningSha1(context) }
 
     var isLoading by remember { mutableStateOf(false) }
     var isAutoChecking by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && Firebase.auth.currentUser != null) {
+                isAutoChecking = false
+                isLoading = false
+                currentOnAuthSuccess()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(Unit) {
         attemptAutoSignIn(
@@ -89,7 +116,7 @@ fun AuthScreen(
             credentialManager = credentialManager,
             onAuthSuccess = {
                 isAutoChecking = false
-                onAuthSuccess()
+                currentOnAuthSuccess()
             },
             onUnauthenticated = { isAutoChecking = false },
             scope = scope
@@ -209,7 +236,7 @@ fun AuthScreen(
                     icon = Icons.Filled.Memory,
                     tint = AmethystPulse,
                     title = "Honest ARM64 Diagnostics",
-                    subtitle = "Real on-device probes for HONOR X7c 5G and OPPO A16 hardware."
+                    subtitle = "Real on-device probes for any Android phone's CPU, RAM & OS."
                 )
 
                 Spacer(modifier = Modifier.height(28.dp))
@@ -223,12 +250,24 @@ fun AuthScreen(
                             .fillMaxWidth()
                             .padding(bottom = 16.dp)
                     ) {
-                        Text(
-                            text = errorMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = CoralAlert,
-                            modifier = Modifier.padding(14.dp)
-                        )
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text(
+                                text = errorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = CoralAlert
+                            )
+                            if (!appSha1.isNullOrBlank() && errorMessage.orEmpty().contains(appSha1)) {
+                                TextButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("App SHA-1", appSha1))
+                                        Toast.makeText(context, "SHA-1 copied", Toast.LENGTH_SHORT).show()
+                                    }
+                                ) {
+                                    Text("Copy APK SHA-1", color = ArcaneAzure)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -241,7 +280,7 @@ fun AuthScreen(
                             credentialManager = credentialManager,
                             onAuthSuccess = {
                                 isLoading = false
-                                onAuthSuccess()
+                                currentOnAuthSuccess()
                             },
                             onAuthError = { msg ->
                                 isLoading = false
@@ -253,7 +292,7 @@ fun AuthScreen(
                             scope = scope
                         )
                     },
-                    enabled = !isLoading,
+                    enabled = !isLoading && !isAutoChecking,
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ArcaneAzure,

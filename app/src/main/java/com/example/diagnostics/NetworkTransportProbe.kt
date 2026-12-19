@@ -25,55 +25,59 @@ object NetworkTransportProbe {
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             for (nif in interfaces) {
-                if (!nif.isUp || nif.isLoopback) continue
-                val name = nif.name.orEmpty()
-                val addrs = nif.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
-                    val host = addr.hostAddress?.substringBefore("%") ?: continue
+                try {
+                    if (!nif.isUp || nif.isLoopback) continue
+                    val name = nif.name.orEmpty()
+                    val addrs = nif.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
+                        val host = addr.hostAddress?.substringBefore("%") ?: continue
 
-                    when (addr) {
-                        is Inet4Address -> {
-                            val isVpnName = name.startsWith("tun") || name.startsWith("wg") ||
-                                name.startsWith("zt") || name.startsWith("tap")
-                            val isCgnat = isTailscaleCgnat(host)
-                            val type = if (isVpnName || isCgnat || (vpnActive && !name.startsWith("wlan"))) {
-                                TransportType.MESH_VPN
-                            } else {
-                                TransportType.LAN
-                            }
-                            val detail = when (type) {
-                                TransportType.MESH_VPN -> if (isCgnat) "Detected Tailscale/CGNAT tunnel ($name)" else "Virtual VPN interface ($name)"
-                                TransportType.LAN -> "Direct Wi-Fi / Hotspot LAN ($name)"
-                                else -> name
-                            }
-                            results.add(
-                                NetworkEndpoint(
-                                    id = "${name}_$host",
-                                    interfaceName = name,
-                                    address = host,
-                                    port = port,
-                                    transportType = type,
-                                    detail = detail
-                                )
-                            )
-                        }
-                        is Inet6Address -> {
-                            if (!addr.isSiteLocalAddress && !addr.isUniqueLocalIpv6()) {
+                        when (addr) {
+                            is Inet4Address -> {
+                                val isVpnName = name.startsWith("tun") || name.startsWith("wg") ||
+                                    name.startsWith("zt") || name.startsWith("tap")
+                                val isCgnat = isTailscaleCgnat(host)
+                                val type = if (isVpnName || isCgnat || (vpnActive && !name.startsWith("wlan"))) {
+                                    TransportType.MESH_VPN
+                                } else {
+                                    TransportType.LAN
+                                }
+                                val detail = when (type) {
+                                    TransportType.MESH_VPN -> if (isCgnat) "Detected Tailscale/CGNAT tunnel ($name)" else "Virtual VPN interface ($name)"
+                                    TransportType.LAN -> "Direct Wi-Fi / Hotspot LAN ($name)"
+                                    else -> name
+                                }
                                 results.add(
                                     NetworkEndpoint(
                                         id = "${name}_$host",
                                         interfaceName = name,
                                         address = host,
                                         port = port,
-                                        transportType = TransportType.IPV6,
-                                        detail = "Public IPv6 ($name) — verify Terraria 1.4.6 support"
+                                        transportType = type,
+                                        detail = detail
                                     )
                                 )
                             }
+                            is Inet6Address -> {
+                                if (!addr.isSiteLocalAddress && !addr.isUniqueLocalIpv6()) {
+                                    results.add(
+                                        NetworkEndpoint(
+                                            id = "${name}_$host",
+                                            interfaceName = name,
+                                            address = host,
+                                            port = port,
+                                            transportType = TransportType.IPV6,
+                                            detail = "Public IPv6 ($name) — verify Terraria 1.4.6 support"
+                                        )
+                                    )
+                                }
+                            }
                         }
                     }
+                } catch (_: Exception) {
+                    // Skip restricted or transient virtual interface without dropping others
                 }
             }
         } catch (_: Exception) {
@@ -85,13 +89,22 @@ object NetworkTransportProbe {
 
     suspend fun probeTcpEndpoint(host: String, port: Int = 7777, timeoutMs: Int = 3000): ProbeResult =
         withContext(Dispatchers.IO) {
-            val cleanHost = host.trim()
-            val label = "$cleanHost:$port"
+            val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
+            val formattedHost = if (cleanHost.contains(":")) "[$cleanHost]" else cleanHost
+            val label = "$formattedHost:$port"
             if (cleanHost.isBlank()) {
                 return@withContext ProbeResult(
                     endpoint = label,
                     reachable = false,
                     message = "No endpoint IP provided to probe.",
+                    checkedAtMs = System.currentTimeMillis()
+                )
+            }
+            if (port !in 1..65535) {
+                return@withContext ProbeResult(
+                    endpoint = label,
+                    reachable = false,
+                    message = "Port must be between 1 and 65535.",
                     checkedAtMs = System.currentTimeMillis()
                 )
             }

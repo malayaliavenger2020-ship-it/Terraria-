@@ -65,19 +65,37 @@ class HostSessionService : Service() {
                 activeTransport = TransportType.fromRaw(intent.getStringExtra(EXTRA_TRANSPORT))
 
                 val notification = buildNotification("Heartbeat active • Lease renewing every 25s")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                val startedForeground = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                    true
+                } catch (_: Exception) {
+                    stopSelf()
+                    false
+                }
+                if (!startedForeground) {
+                    return START_NOT_STICKY
                 }
                 startHeartbeatLoop()
             }
         }
         return START_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        heartbeatJob?.cancel()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        stopSelf(startId)
     }
 
     private fun startHeartbeatLoop() {
@@ -111,21 +129,28 @@ class HostSessionService : Service() {
 
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java) ?: return
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notification_channel_host),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notification_channel_desc)
+            try {
+                val manager = getSystemService(NotificationManager::class.java) ?: return
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.notification_channel_host),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = getString(R.string.notification_channel_desc)
+                }
+                manager.createNotificationChannel(channel)
+            } catch (_: Exception) {
             }
-            manager.createNotificationChannel(channel)
         }
     }
 
     private fun updateNotification(statusText: String) {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(NOTIFICATION_ID, buildNotification(statusText))
+        try {
+            val manager = getSystemService(NotificationManager::class.java) ?: return
+            manager.notify(NOTIFICATION_ID, buildNotification(statusText))
+        } catch (_: SecurityException) {
+        } catch (_: Exception) {
+        }
     }
 
     private fun buildNotification(statusText: String): Notification {
@@ -146,7 +171,7 @@ class HostSessionService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_host)
             .setContentTitle("Hosting: $activeWorldName")
             .setContentText(statusText)
             .setOngoing(true)
@@ -193,10 +218,14 @@ class HostSessionService : Service() {
                 putExtra(EXTRA_ENDPOINT_PORT, endpointPort)
                 putExtra(EXTRA_TRANSPORT, transportType.name)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Exception) {
+                // Gracefully avoid crash if OS blocks background FGS start
             }
         }
 
@@ -212,14 +241,23 @@ class HostSessionService : Service() {
                 putExtra(EXTRA_ENDPOINT_PORT, endpointPort)
                 putExtra(EXTRA_TRANSPORT, transportType.name)
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                // Service may not be running while app is idle or backgrounded
+            }
         }
 
         fun stop(context: Context) {
             val intent = Intent(context, HostSessionService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                // Safe no-op if service is already stopped
+            }
         }
     }
 }
+

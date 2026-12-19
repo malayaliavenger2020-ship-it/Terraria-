@@ -3,12 +3,15 @@ package com.example.ui.auth
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -22,6 +25,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.security.MessageDigest
 
 tailrec fun Context?.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -37,6 +42,68 @@ private fun resolveDefaultWebClientId(context: Context): String? {
     } catch (_: Exception) {
         null
     }
+}
+
+fun getAppSigningSha1(context: Context): String? {
+    return try {
+        val pm = context.packageManager
+        val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            val signingInfo = info.signingInfo
+            val sig = if (signingInfo?.hasMultipleSigners() == true) {
+                signingInfo.apkContentsSigners?.firstOrNull()
+            } else {
+                signingInfo?.signingCertificateHistory?.firstOrNull()
+            }
+            sig?.toByteArray()
+        } else {
+            @Suppress("DEPRECATION")
+            val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+            @Suppress("DEPRECATION")
+            info.signatures?.firstOrNull()?.toByteArray()
+        }
+        val bytes = certBytes ?: return null
+        val digest = MessageDigest.getInstance("SHA-1").digest(bytes)
+        digest.joinToString(":") { "%02X".format(it) }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun isLikelyConfigOrSha1Error(rawMessage: String?): Boolean {
+    if (rawMessage.isNullOrBlank()) return false
+    val m = rawMessage.lowercase()
+    return m.contains("reauth") ||
+        m.contains("[16]") ||
+        m.contains("[10]") ||
+        m.contains("28444") ||
+        m.contains("developer") ||
+        m.contains("sha") ||
+        m.contains("signature") ||
+        m.contains("not authorized") ||
+        m.contains("caller is not authorized") ||
+        m.contains("misconfig") ||
+        m.contains("api exception: 10")
+}
+
+private fun isUserDismissal(rawMessage: String?): Boolean {
+    if (rawMessage.isNullOrBlank()) return true
+    val m = rawMessage.lowercase()
+    if (isLikelyConfigOrSha1Error(m)) return false
+    return m.contains("cancel") ||
+        m.contains("dismiss") ||
+        m.contains("closed") ||
+        m.contains("user")
+}
+
+private fun formatAuthError(context: Context, error: Throwable): String {
+    val detail = error.localizedMessage ?: error.javaClass.simpleName
+    if (isLikelyConfigOrSha1Error(detail)) {
+        val sha1 = getAppSigningSha1(context)
+        val shaNote = if (!sha1.isNullOrBlank()) "\n\nAdd this APK SHA-1 in Firebase Console:\n$sha1" else ""
+        return "Google rejected this app's signing certificate ($detail).$shaNote"
+    }
+    return "Google Sign-In failed: $detail"
 }
 
 fun attemptAutoSignIn(
@@ -69,7 +136,10 @@ fun attemptAutoSignIn(
 
     scope.launch {
         try {
-            val cred = credentialManager.getCredential(activity, request).credential
+            val result = withTimeoutOrNull(4_500L) {
+                credentialManager.getCredential(activity, request)
+            }
+            val cred = result?.credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
@@ -101,29 +171,70 @@ fun onGoogleSignInClicked(
         onAuthError("Google Sign-In configuration missing: google-services.json was not included in this build.")
         return
     }
-    val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
-    val request = GetCredentialRequest.Builder()
-        .addCredentialOption(signInOption)
-        .build()
 
     scope.launch {
         try {
-            val cred = credentialManager.getCredential(activity, request).credential
-            if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
+            val primaryRequest = GetCredentialRequest.Builder()
+                .addCredentialOption(
+                    GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+                )
+                .build()
+
+            val credential = try {
+                credentialManager.getCredential(activity, primaryRequest).credential
+            } catch (e: GetCredentialCancellationException) {
+                val msg = e.message.orEmpty()
+                if (!isUserDismissal(msg)) {
+                    Log.e("Auth", "Sign-in rejected inside CredentialManager: $msg", e)
+                    onAuthError(formatAuthError(context, e))
+                } else {
+                    Log.w("Auth", "Google Sign-In cancelled by user: $msg")
+                    onAuthCancelled()
+                }
+                return@launch
+            } catch (primaryErr: GetCredentialException) {
+                Log.w("Auth", "Primary SignInWithGoogle option failed (${primaryErr.javaClass.simpleName}: ${primaryErr.message}); retrying with GoogleIdOption")
+                val fallbackRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(
+                        GetGoogleIdOption.Builder()
+                            .setFilterByAuthorizedAccounts(false)
+                            .setServerClientId(clientId)
+                            .setAutoSelectEnabled(false)
+                            .build()
+                    )
+                    .build()
+                credentialManager.getCredential(activity, fallbackRequest).credential
+            }
+
+            if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                val idToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
+                if (idToken.isBlank()) {
+                    onAuthError("Google returned an empty sign-in token. Please try again.")
+                    return@launch
+                }
+                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
+                if (Firebase.auth.currentUser != null) {
+                    onAuthSuccess()
+                } else {
+                    onAuthError("Account selected, but Firebase session did not start. Please try again.")
+                }
             } else {
-                onAuthError("Unexpected credential type returned by Google Play services.")
+                onAuthError("Unexpected credential type returned (${credential.type}). Please update Google Play Services.")
             }
         } catch (e: GetCredentialCancellationException) {
-            Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
-            onAuthCancelled()
+            val msg = e.message.orEmpty()
+            if (!isUserDismissal(msg)) {
+                Log.e("Auth", "Fallback sign-in rejected: $msg", e)
+                onAuthError(formatAuthError(context, e))
+            } else {
+                Log.w("Auth", "Google Sign-In cancelled: $msg")
+                onAuthCancelled()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e("Auth", "Google Sign-In failed", e)
-            onAuthError(e.localizedMessage ?: "Google Sign-In failed. Please try again.")
+            onAuthError(formatAuthError(context, e))
         }
     }
 }
@@ -152,3 +263,4 @@ fun signOut(
         }
     }
 }
+

@@ -8,7 +8,7 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
-import java.util.Base64
+import java.util.Locale
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -41,6 +41,65 @@ object WorldChunkEngine {
     const val DEFAULT_CHUNK_SIZE_BYTES = 512_000
     const val MAX_CHUNKS = 200
     const val MAX_RAW_WORLD_BYTES = 104_857_600L // 100 MiB safety guard
+
+    private const val B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    private val B64_DECODE = IntArray(128) { -1 }.apply {
+        for (i in B64_ALPHABET.indices) {
+            this[B64_ALPHABET[i].code] = i
+        }
+    }
+
+    fun encodeBase64(input: ByteArray): String {
+        val out = StringBuilder(((input.size + 2) / 3) * 4)
+        var i = 0
+        while (i < input.size) {
+            val b0 = input[i].toInt() and 0xFF
+            val b1 = if (i + 1 < input.size) input[i + 1].toInt() and 0xFF else 0
+            val b2 = if (i + 2 < input.size) input[i + 2].toInt() and 0xFF else 0
+
+            out.append(B64_ALPHABET[b0 ushr 2])
+            out.append(B64_ALPHABET[((b0 and 0x03) shl 4) or (b1 ushr 4)])
+            out.append(if (i + 1 < input.size) B64_ALPHABET[((b1 and 0x0F) shl 2) or (b2 ushr 6)] else '=')
+            out.append(if (i + 2 < input.size) B64_ALPHABET[b2 and 0x3F] else '=')
+            i += 3
+        }
+        return out.toString()
+    }
+
+    fun decodeBase64(input: String): ByteArray {
+        val cleaned = input.filterNot { it == '\n' || it == '\r' || it == ' ' || it == '\t' }
+        if (cleaned.isEmpty()) return ByteArray(0)
+        require(cleaned.length % 4 == 0) { "Invalid Base64 length" }
+        val padding = when {
+            cleaned.endsWith("==") -> 2
+            cleaned.endsWith("=") -> 1
+            else -> 0
+        }
+        val outLen = (cleaned.length / 4) * 3 - padding
+        val out = ByteArray(outLen)
+        var inIdx = 0
+        var outIdx = 0
+        while (inIdx < cleaned.length) {
+            val c0 = decodeChar(cleaned[inIdx])
+            val c1 = decodeChar(cleaned[inIdx + 1])
+            val c2Char = cleaned[inIdx + 2]
+            val c3Char = cleaned[inIdx + 3]
+            val c2 = if (c2Char == '=') 0 else decodeChar(c2Char)
+            val c3 = if (c3Char == '=') 0 else decodeChar(c3Char)
+            val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
+            if (outIdx < outLen) out[outIdx++] = ((triple ushr 16) and 0xFF).toByte()
+            if (outIdx < outLen) out[outIdx++] = ((triple ushr 8) and 0xFF).toByte()
+            if (outIdx < outLen) out[outIdx++] = (triple and 0xFF).toByte()
+            inIdx += 4
+        }
+        return out
+    }
+
+    private fun decodeChar(ch: Char): Int {
+        val code = ch.code
+        require(code in 0..127 && B64_DECODE[code] >= 0) { "Invalid Base64 character" }
+        return B64_DECODE[code]
+    }
 
     fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -165,7 +224,7 @@ object WorldChunkEngine {
         require(start in 0 until compressedBytes.size) { "Chunk index $index out of range" }
         val end = minOf(start + chunkSizeBytes, compressedBytes.size)
         val slice = compressedBytes.copyOfRange(start, end)
-        val encoded = Base64.getEncoder().encodeToString(slice)
+        val encoded = encodeBase64(slice)
         return PreparedChunk(
             index = index,
             byteLength = slice.size,
@@ -175,7 +234,7 @@ object WorldChunkEngine {
     }
 
     fun decodeAndVerifyChunk(base64Payload: String, expectedSha256: String): ByteArray {
-        val bytes = Base64.getDecoder().decode(base64Payload)
+        val bytes = decodeBase64(base64Payload)
         val actual = sha256Hex(bytes)
         require(actual.equals(expectedSha256, ignoreCase = true)) {
             "Chunk SHA-256 mismatch (expected ${expectedSha256.take(8)}, got ${actual.take(8)})"
@@ -216,6 +275,22 @@ object WorldChunkEngine {
             fos.write(bytes)
             fos.fd.sync()
         }
+        finalizeAtomicTmp(tmp, targetFile)
+    }
+
+    fun copyFileAtomic(sourceFile: File, targetFile: File) {
+        targetFile.parentFile?.mkdirs()
+        val tmp = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        FileInputStream(sourceFile).use { input ->
+            FileOutputStream(tmp).use { fos ->
+                input.copyTo(fos, bufferSize = 16_384)
+                fos.fd.sync()
+            }
+        }
+        finalizeAtomicTmp(tmp, targetFile)
+    }
+
+    private fun finalizeAtomicTmp(tmp: File, targetFile: File) {
         if (targetFile.exists() && !targetFile.delete()) {
             tmp.copyTo(targetFile, overwrite = true)
             tmp.delete()
@@ -228,9 +303,9 @@ object WorldChunkEngine {
     fun formatBytes(bytes: Long): String {
         if (bytes < 1024L) return "$bytes B"
         val kb = bytes / 1024.0
-        if (kb < 1024.0) return String.format("%.1f KB", kb)
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
         val mb = kb / 1024.0
-        return String.format("%.2f MB", mb)
+        return String.format(Locale.US, "%.2f MB", mb)
     }
 
     fun shortHash(hash: String?): String {
@@ -238,3 +313,4 @@ object WorldChunkEngine {
         return hash.take(8)
     }
 }
+

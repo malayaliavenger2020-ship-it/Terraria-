@@ -3,7 +3,7 @@
     <string name="auth_tagline">Cloud-synchronized world vault, distributed host lock, and ARM64 feasibility lab for Terraria Mobile 1.4.6.</string>
     <string name="auth_sign_in_google">Sign in with Google</string>
     <string name="auth_signing_in">Signing in…</string>
-    <string name="auth_device_targets">HONOR X7c 5G  •  OPPO A16</string>
+    <string name="auth_device_targets">All Android Phones  •  ARM64 &amp; ARMv7</string>
     <string name="nav_dashboard">Dashboard</string>
     <string name="nav_versions">Versions</string>
     <string name="nav_arm64">ARM64 Lab</string>

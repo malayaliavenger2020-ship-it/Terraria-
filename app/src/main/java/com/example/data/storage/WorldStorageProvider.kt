@@ -340,7 +340,7 @@ class FirestoreChunkStorageProvider(
         val cachedFile = File(worldsDir(), "${world.id}.wld")
         val stagedRaw = File(pending.localRawFilePath)
         if (stagedRaw.exists()) {
-            WorldChunkEngine.writeAtomic(cachedFile, stagedRaw.readBytes())
+            WorldChunkEngine.copyFileAtomic(stagedRaw, cachedFile)
             stagedRaw.delete()
         }
         File(pending.localCompressedFilePath).delete()
