@@ -36,10 +36,40 @@ service cloud.firestore {
       return list is list && list.size() >= 1 && list.size() <= 16 && list[0] is string;
     }
 
+    function worldPath(worldId) {
+      return /databases/$(database)/documents/worlds/$(worldId);
+    }
+
+    function versionPath(worldId, versionId) {
+      return /databases/$(database)/documents/worlds/$(worldId)/versions/$(versionId);
+    }
+
     function isWorldMember(worldId) {
       return isSignedIn() &&
-        exists(/databases/$(database)/documents/worlds/$(worldId)) &&
-        request.auth.uid in get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids;
+        exists(worldPath(worldId)) &&
+        request.auth.uid in get(worldPath(worldId)).data.memberUids;
+    }
+
+    function isWorldMemberAfter(worldId) {
+      return isSignedIn() &&
+        existsAfter(worldPath(worldId)) &&
+        request.auth.uid in getAfter(worldPath(worldId)).data.memberUids;
+    }
+
+    function isWorldOwner(worldId) {
+      return isSignedIn() &&
+        exists(worldPath(worldId)) &&
+        get(worldPath(worldId)).data.ownerUid == request.auth.uid;
+    }
+
+    function matchesWorldMembers(worldId, memberUids) {
+      return exists(worldPath(worldId)) &&
+        memberUids == get(worldPath(worldId)).data.memberUids;
+    }
+
+    function matchesWorldMembersAfter(worldId, memberUids) {
+      return existsAfter(worldPath(worldId)) &&
+        memberUids == getAfter(worldPath(worldId)).data.memberUids;
     }
 
     // --- Entity Validation Helpers ---
@@ -142,6 +172,9 @@ service cloud.firestore {
         isValidInvite(incoming()) &&
         incoming().inviteCode == inviteCode &&
         incoming().ownerUid == request.auth.uid &&
+        existsAfter(worldPath(incoming().worldId)) &&
+        getAfter(worldPath(incoming().worldId)).data.ownerUid == request.auth.uid &&
+        getAfter(worldPath(incoming().worldId)).data.inviteCode == inviteCode &&
         incoming().keys().hasAll(['inviteCode', 'worldId', 'worldName', 'ownerUid', 'createdAt']) &&
         incoming().keys().hasOnly(['inviteCode', 'worldId', 'worldName', 'ownerUid', 'createdAt']);
 
@@ -170,15 +203,24 @@ service cloud.firestore {
         incoming().inviteCode == existing().inviteCode &&
         incoming().createdAt == existing().createdAt &&
         (
-          // Action 1: Current member updates world settings
-          (request.auth.uid in existing().memberUids &&
+          // Action 1: World owner updates room settings
+          (existing().ownerUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'terrariaVersion', 'worldSize', 'retentionLimit', 'idleTimeoutSeconds', 'updatedAt'])) ||
-          // Action 2: Current member atomically commits authoritative version pointer
+          // Action 2: Owner or version uploader commits/restores authoritative version pointer
           (request.auth.uid in existing().memberUids &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['activeVersionId', 'activeVersionNumber', 'activeRawSizeBytes', 'activeCompressedSizeBytes', 'activeRawSha256', 'lastSavedByDevice', 'lastSavedAt', 'updatedAt'])) ||
-          // Action 3: Join via valid invite code (append self only, never remove members)
+            incoming().diff(existing()).affectedKeys().hasOnly(['activeVersionId', 'activeVersionNumber', 'activeRawSizeBytes', 'activeCompressedSizeBytes', 'activeRawSha256', 'lastSavedByDevice', 'lastSavedAt', 'updatedAt']) &&
+            incoming().activeVersionId is string &&
+            isValidId(incoming().activeVersionId) &&
+            existsAfter(versionPath(worldId, incoming().activeVersionId)) &&
+            getAfter(versionPath(worldId, incoming().activeVersionId)).data.status == 'COMMITTED' &&
+            getAfter(versionPath(worldId, incoming().activeVersionId)).data.versionNumber == incoming().activeVersionNumber &&
+            getAfter(versionPath(worldId, incoming().activeVersionId)).data.rawSha256 == incoming().activeRawSha256 &&
+            (existing().ownerUid == request.auth.uid ||
+              getAfter(versionPath(worldId, incoming().activeVersionId)).data.uploadedByUid == request.auth.uid)) ||
+          // Action 3: Join via valid invite code (append self only, no duplicates, never remove members)
           (exists(/databases/$(database)/documents/invites/$(existing().inviteCode)) &&
             get(/databases/$(database)/documents/invites/$(existing().inviteCode)).data.worldId == worldId &&
+            !(request.auth.uid in existing().memberUids) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
             incoming().memberUids.hasAll(existing().memberUids) &&
             incoming().memberUids.size() == existing().memberUids.size() + 1 &&
@@ -199,8 +241,8 @@ service cloud.firestore {
           isValidMember(incoming()) &&
           memberUid == request.auth.uid &&
           incoming().uid == request.auth.uid &&
-          request.auth.uid in incoming().memberUids &&
-          isWorldMember(worldId) &&
+          isWorldMemberAfter(worldId) &&
+          matchesWorldMembersAfter(worldId, incoming().memberUids) &&
           incoming().keys().hasAll(['uid', 'displayName', 'deviceModel', 'ramTotalMb', 'ramAvailableMb', 'abi', 'connectionState', 'memberUids', 'lastSeenAt', 'updatedAt']) &&
           incoming().keys().hasOnly(['uid', 'displayName', 'deviceModel', 'ramTotalMb', 'ramAvailableMb', 'abi', 'connectionState', 'memberUids', 'lastSeenAt', 'updatedAt']);
 
@@ -212,11 +254,13 @@ service cloud.firestore {
           (
             // Self heartbeat & telemetry update
             (request.auth.uid == memberUid &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'deviceModel', 'ramTotalMb', 'ramAvailableMb', 'abi', 'connectionState', 'memberUids', 'lastSeenAt', 'updatedAt'])) ||
-            // Sync memberUids when another friend joins the room
+              isWorldMember(worldId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'deviceModel', 'ramTotalMb', 'ramAvailableMb', 'abi', 'connectionState', 'memberUids', 'lastSeenAt', 'updatedAt']) &&
+              matchesWorldMembers(worldId, incoming().memberUids)) ||
+            // Sync denormalized memberUids when membership changes
             (isWorldMember(worldId) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
-              incoming().memberUids == get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids)
+              matchesWorldMembers(worldId, incoming().memberUids))
           );
 
         allow delete: if isSignedIn() && isValidId(worldId) && isValidId(memberUid) && request.auth.uid == memberUid;
@@ -235,7 +279,8 @@ service cloud.firestore {
           incoming().status == 'UNLOCKED' &&
           incoming().hostUid == '' &&
           incoming().fencingToken == 0 &&
-          isWorldMember(worldId) &&
+          isWorldMemberAfter(worldId) &&
+          matchesWorldMembersAfter(worldId, incoming().memberUids) &&
           incoming().keys().hasAll(['status', 'hostUid', 'hostName', 'hostDevice', 'leaseId', 'fencingToken', 'endpointHost', 'endpointPort', 'transportType', 'connectedPlayerUids', 'memberUids', 'updatedAt']) &&
           incoming().keys().hasOnly(['status', 'hostUid', 'hostName', 'hostDevice', 'leaseId', 'fencingToken', 'endpointHost', 'endpointPort', 'transportType', 'connectedPlayerUids', 'memberUids', 'acquiredAt', 'heartbeatAt', 'expiresAt', 'updatedAt']);
 
@@ -252,6 +297,7 @@ service cloud.firestore {
               incoming().leaseId.size() >= 8 &&
               incoming().fencingToken == existing().fencingToken + 1 &&
               incoming().expiresAt is timestamp &&
+              matchesWorldMembers(worldId, incoming().memberUids) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'hostUid', 'hostName', 'hostDevice', 'leaseId', 'fencingToken', 'endpointHost', 'endpointPort', 'transportType', 'connectedPlayerUids', 'memberUids', 'acquiredAt', 'heartbeatAt', 'expiresAt', 'updatedAt'])) ||
             // Action 2: Active host renews heartbeat or updates reachable endpoint / players
             (existing().status == 'LOCKED' &&
@@ -271,7 +317,7 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'hostUid', 'hostName', 'hostDevice', 'leaseId', 'endpointHost', 'endpointPort', 'transportType', 'connectedPlayerUids', 'heartbeatAt', 'expiresAt', 'updatedAt'])) ||
             // Action 4: Sync memberUids when a friend joins
             (incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
-              incoming().memberUids == get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids)
+              matchesWorldMembers(worldId, incoming().memberUids))
           );
 
         allow delete: if false;
@@ -290,6 +336,7 @@ service cloud.firestore {
           incoming().uploadedByUid == request.auth.uid &&
           incoming().status == 'UPLOADING' &&
           isWorldMember(worldId) &&
+          matchesWorldMembers(worldId, incoming().memberUids) &&
           incoming().keys().hasAll(['versionNumber', 'status', 'rawSizeBytes', 'compressedSizeBytes', 'chunkCount', 'chunkSizeBytes', 'rawSha256', 'compressedSha256', 'uploadedByUid', 'uploadedByDevice', 'parentVersionId', 'fencingToken', 'notes', 'memberUids', 'createdAt']) &&
           incoming().keys().hasOnly(['versionNumber', 'status', 'rawSizeBytes', 'compressedSizeBytes', 'chunkCount', 'chunkSizeBytes', 'rawSha256', 'compressedSha256', 'uploadedByUid', 'uploadedByDevice', 'parentVersionId', 'fencingToken', 'notes', 'memberUids', 'createdAt', 'committedAt']);
 
@@ -309,16 +356,21 @@ service cloud.firestore {
               existing().uploadedByUid == request.auth.uid &&
               incoming().status in ['COMMITTED', 'CORRUPTED'] &&
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'committedAt'])) ||
-            // Terminal archive transition COMMITTED -> ARCHIVED
+            // Terminal archive transition COMMITTED -> ARCHIVED (uploader or world owner only)
             (existing().status == 'COMMITTED' &&
+              (existing().uploadedByUid == request.auth.uid || isWorldOwner(worldId)) &&
               incoming().status == 'ARCHIVED' &&
               incoming().diff(existing()).affectedKeys().hasOnly(['status'])) ||
             // Sync denormalized memberUids
             (incoming().diff(existing()).affectedKeys().hasOnly(['memberUids']) &&
-              incoming().memberUids == get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids)
+              matchesWorldMembers(worldId, incoming().memberUids))
           );
 
-        allow delete: if isSignedIn() && isValidId(worldId) && isValidId(versionId) && isWorldMember(worldId) &&
+        allow delete: if isSignedIn() &&
+          isValidId(worldId) &&
+          isValidId(versionId) &&
+          isWorldMember(worldId) &&
+          (existing().uploadedByUid == request.auth.uid || isWorldOwner(worldId)) &&
           existing().status in ['UPLOADING', 'CORRUPTED', 'ARCHIVED'];
 
         // --- /worlds/{worldId}/versions/{versionId}/chunks/{chunkId} ---
@@ -334,6 +386,11 @@ service cloud.firestore {
             isValidChunk(incoming()) &&
             incoming().uploadedByUid == request.auth.uid &&
             isWorldMember(worldId) &&
+            matchesWorldMembers(worldId, incoming().memberUids) &&
+            exists(versionPath(worldId, versionId)) &&
+            get(versionPath(worldId, versionId)).data.status == 'UPLOADING' &&
+            get(versionPath(worldId, versionId)).data.uploadedByUid == request.auth.uid &&
+            incoming().chunkIndex < get(versionPath(worldId, versionId)).data.chunkCount &&
             incoming().keys().hasAll(['chunkIndex', 'payload', 'byteLength', 'chunkSha256', 'uploadedByUid', 'memberUids', 'uploadedAt']) &&
             incoming().keys().hasOnly(['chunkIndex', 'payload', 'byteLength', 'chunkSha256', 'uploadedByUid', 'memberUids', 'uploadedAt']);
 
@@ -348,9 +405,14 @@ service cloud.firestore {
             incoming().uploadedAt == existing().uploadedAt &&
             isWorldMember(worldId) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids']) &&
-            incoming().memberUids == get(/databases/$(database)/documents/worlds/$(worldId)).data.memberUids;
+            matchesWorldMembers(worldId, incoming().memberUids);
 
-          allow delete: if isSignedIn() && isValidId(worldId) && isValidId(versionId) && isValidId(chunkId) && isWorldMember(worldId);
+          allow delete: if isSignedIn() &&
+            isValidId(worldId) &&
+            isValidId(versionId) &&
+            isValidId(chunkId) &&
+            isWorldMember(worldId) &&
+            (existing().uploadedByUid == request.auth.uid || isWorldOwner(worldId));
         }
       }
     }

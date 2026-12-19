@@ -45,7 +45,7 @@
       "properties": {
         "uid": { "type": "string", "description": "Member Firebase Auth UID." },
         "displayName": { "type": "string", "description": "Google account display name." },
-        "deviceModel": { "type": "string", "description": "Actual Android device model (e.g., HONOR X7c 5G, OPPO A16)." },
+        "deviceModel": { "type": "string", "description": "Actual Android device manufacturer and model." },
         "ramTotalMb": { "type": "integer", "description": "Total device RAM in MiB." },
         "ramAvailableMb": { "type": "integer", "description": "Available device RAM in MiB." },
         "abi": { "type": "string", "description": "Primary CPU ABI (e.g., arm64-v8a)." },

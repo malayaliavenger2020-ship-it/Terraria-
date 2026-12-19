@@ -8,16 +8,20 @@ import com.example.data.model.HostLock
 import com.example.data.model.LockStatus
 import com.example.data.model.SharedWorld
 import com.example.data.model.TransportType
+import com.example.data.model.VersionStatus
 import com.example.data.model.WorldMember
 import com.example.data.model.WorldSize
 import com.example.data.model.WorldVersion
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.WriteBatch
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -32,7 +36,7 @@ import java.util.UUID
 
 class HostLockConflictException(message: String) : IllegalStateException(message)
 
-class WorldRepository(private val db: FirebaseFirestore) {
+class WorldRepository(internal val db: FirebaseFirestore) {
 
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
@@ -45,6 +49,11 @@ class WorldRepository(private val db: FirebaseFirestore) {
     companion object {
         const val LEASE_DURATION_MS = 90_000L
         const val HEARTBEAT_INTERVAL_MS = 25_000L
+        const val MAX_WORLDS_LIMIT = 25L
+        const val MAX_MEMBERS_LIMIT = 16L
+        const val VERSIONS_PAGE_SIZE = 10L
+        const val SYNC_VERSIONS_PAGE_SIZE = 50L
+        const val MAX_BATCH_OPS = 450
         private const val INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     }
 
@@ -64,16 +73,26 @@ class WorldRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    fun observeMyWorlds(): Flow<List<SharedWorld>> = flow {
+    private suspend fun commitChunked(operations: List<(WriteBatch) -> Unit>) {
+        if (operations.isEmpty()) return
+        for (chunk in operations.chunked(MAX_BATCH_OPS)) {
+            val batch = db.batch()
+            chunk.forEach { apply -> apply(batch) }
+            batch.commit().await()
+        }
+    }
+
+    fun observeMyWorlds(limit: Long = MAX_WORLDS_LIMIT): Flow<List<SharedWorld>> = flow {
         val uid = requireUserId()
         val path = "worlds"
         emitAll(
             db.collection(path)
                 .whereArrayContains("memberUids", uid)
+                .orderBy("updatedAt", Query.Direction.DESCENDING)
+                .limit(limit.coerceIn(1L, MAX_WORLDS_LIMIT))
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(SharedWorld::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.updatedAt?.toDate()?.time ?: 0L }
                 }
                 .catch { error ->
                     val fsErr = generateSequence(error) { it.cause }
@@ -94,10 +113,11 @@ class WorldRepository(private val db: FirebaseFirestore) {
         emitAll(
             db.collection("worlds").document(worldId).collection("members")
                 .whereArrayContains("memberUids", uid)
+                .orderBy("lastSeenAt", Query.Direction.DESCENDING)
+                .limit(MAX_MEMBERS_LIMIT)
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(WorldMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.lastSeenAt?.toDate()?.time ?: 0L }
                 }
                 .catch { error ->
                     val fsErr = generateSequence(error) { it.cause }
@@ -135,16 +155,20 @@ class WorldRepository(private val db: FirebaseFirestore) {
         )
     }
 
-    fun observeVersions(worldId: String): Flow<List<WorldVersion>> = flow {
+    fun observeVersions(
+        worldId: String,
+        limit: Long = VERSIONS_PAGE_SIZE
+    ): Flow<List<WorldVersion>> = flow {
         val uid = requireUserId()
         val path = "worlds/$worldId/versions"
         emitAll(
             db.collection("worlds").document(worldId).collection("versions")
                 .whereArrayContains("memberUids", uid)
+                .orderBy("versionNumber", Query.Direction.DESCENDING)
+                .limit(limit.coerceIn(1L, 100L))
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(WorldVersion::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.versionNumber }
                 }
                 .catch { error ->
                     val fsErr = generateSequence(error) { it.cause }
@@ -157,6 +181,28 @@ class WorldRepository(private val db: FirebaseFirestore) {
                     throw error
                 }
         )
+    }
+
+    suspend fun getVersion(worldId: String, versionId: String): Result<WorldVersion?> {
+        val path = "worlds/$worldId/versions/$versionId"
+        return try {
+            requireUserId()
+            val snap = db.collection("worlds")
+                .document(worldId)
+                .collection("versions")
+                .document(versionId)
+                .get()
+                .await()
+            val ver = if (snap.exists()) {
+                snap.toObject(WorldVersion::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            } else null
+            Result.success(ver)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            Result.failure(e)
+        }
     }
 
     suspend fun createWorld(
@@ -179,7 +225,7 @@ class WorldRepository(private val db: FirebaseFirestore) {
             val memberRef = worldRef.collection("members").document(uid)
             val lockRef = worldRef.collection("session").document("lock")
 
-            // Create world & invite first so isWorldMember() passes for subcollection docs
+            // Single atomic batch (validated via existsAfter/getAfter in firestore.rules)
             db.runBatch { batch ->
                 batch.set(
                     worldRef,
@@ -207,9 +253,6 @@ class WorldRepository(private val db: FirebaseFirestore) {
                         "createdAt" to FieldValue.serverTimestamp()
                     )
                 )
-            }.await()
-
-            db.runBatch { batch ->
                 batch.set(
                     memberRef,
                     memberPayload(uid, listOf(uid), telemetry, ConnectionState.ONLINE)
@@ -269,13 +312,14 @@ class WorldRepository(private val db: FirebaseFirestore) {
                 ?: error("Invite record is incomplete.")
 
             val worldRef = db.collection("worlds").document(worldId)
-            val updatedMembers = db.runTransaction { tx ->
+            val (joinedFreshly, updatedMembers) = db.runTransaction { tx ->
                 val worldSnap = tx.get(worldRef)
                 val existing = (worldSnap.data?.get("memberUids") as? List<*>)
                     ?.filterIsInstance<String>()
                     ?: emptyList()
-                val next = if (uid in existing) existing else existing + uid
-                if (uid !in existing) {
+                val added = uid !in existing
+                val next = if (added) existing + uid else existing
+                if (added) {
                     tx.update(
                         worldRef,
                         mapOf(
@@ -284,23 +328,30 @@ class WorldRepository(private val db: FirebaseFirestore) {
                         )
                     )
                 }
-                next
+                added to next
             }.await()
 
-            // Create or refresh own member doc and sync lock memberUids
+            // Batch member creation/refresh + lock memberUids sync together
             val memberRef = worldRef.collection("members").document(uid)
-            memberRef.set(memberPayload(uid, updatedMembers, telemetry, ConnectionState.ONLINE)).await()
-
             val lockRef = worldRef.collection("session").document("lock")
             try {
-                lockRef.update(
-                    mapOf(
-                        "memberUids" to updatedMembers,
-                        "updatedAt" to FieldValue.serverTimestamp()
+                db.runBatch { batch ->
+                    batch.set(memberRef, memberPayload(uid, updatedMembers, telemetry, ConnectionState.ONLINE))
+                    batch.update(
+                        lockRef,
+                        mapOf(
+                            "memberUids" to updatedMembers,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
                     )
-                ).await()
+                }.await()
             } catch (_: Exception) {
-                // Non-fatal if lock doc is concurrently updating; owner sync will reconcile
+                // Fallback if lock doc is concurrently changing; still ensure own member record exists
+                memberRef.set(memberPayload(uid, updatedMembers, telemetry, ConnectionState.ONLINE)).await()
+            }
+
+            if (joinedFreshly) {
+                syncDenormalizedMemberUids(SharedWorld(id = worldId, memberUids = updatedMembers))
             }
 
             Result.success(worldId)
@@ -312,17 +363,21 @@ class WorldRepository(private val db: FirebaseFirestore) {
         }
     }
 
+    /**
+     * Propagates updated world.memberUids to stale subcollection docs in chunked batches.
+     * Avoids downloading chunk Base64 payloads by deriving deterministic chunk doc IDs ("0".."N-1").
+     */
     suspend fun syncDenormalizedMemberUids(world: SharedWorld): Result<Unit> {
         val path = "worlds/${world.id}"
         return try {
             val uid = requireUserId()
-            // Avoid redundant lookups/race windows when only the creator exists in the room
             if (world.memberUids.size <= 1) {
                 return Result.success(Unit)
             }
             val worldRef = db.collection("worlds").document(world.id)
+            val ops = mutableListOf<(WriteBatch) -> Unit>()
 
-            // Sync lock memberUids
+            // 1. Check lock doc
             val lockRef = worldRef.collection("session").document("lock")
             val lockSnap = try {
                 lockRef.get().await()
@@ -332,52 +387,70 @@ class WorldRepository(private val db: FirebaseFirestore) {
             val lockMembers = (lockSnap?.data?.get("memberUids") as? List<*>)
                 ?.filterIsInstance<String>() ?: emptyList()
             if (lockSnap != null && lockSnap.exists() && lockMembers != world.memberUids) {
-                lockRef.update(
-                    mapOf(
-                        "memberUids" to world.memberUids,
-                        "updatedAt" to FieldValue.serverTimestamp()
+                ops.add { batch ->
+                    batch.update(
+                        lockRef,
+                        mapOf(
+                            "memberUids" to world.memberUids,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
                     )
-                ).await()
+                }
             }
 
-            // Sync member docs visible to this user
+            // 2. Check member docs (bounded at 16 by room cap)
             val memberSnap = worldRef.collection("members")
                 .whereArrayContains("memberUids", uid)
+                .limit(MAX_MEMBERS_LIMIT)
                 .get()
                 .await()
             for (doc in memberSnap.documents) {
                 val cur = (doc.data?.get("memberUids") as? List<*>)?.filterIsInstance<String>() ?: emptyList()
                 if (cur != world.memberUids) {
-                    doc.reference.update(
-                        mapOf(
-                            "memberUids" to world.memberUids,
-                            "updatedAt" to FieldValue.serverTimestamp()
+                    val ref = doc.reference
+                    ops.add { batch ->
+                        batch.update(
+                            ref,
+                            mapOf(
+                                "memberUids" to world.memberUids,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
                         )
-                    ).await()
-                }
-            }
-
-            // Sync version & chunk docs
-            val versSnap = worldRef.collection("versions")
-                .whereArrayContains("memberUids", uid)
-                .get()
-                .await()
-            for (verDoc in versSnap.documents) {
-                val cur = (verDoc.data?.get("memberUids") as? List<*>)?.filterIsInstance<String>() ?: emptyList()
-                if (cur != world.memberUids) {
-                    verDoc.reference.update("memberUids", world.memberUids).await()
-                    val chunksSnap = verDoc.reference.collection("chunks")
-                        .whereArrayContains("memberUids", uid)
-                        .get()
-                        .await()
-                    for (chunkDoc in chunksSnap.documents) {
-                        val cCur = (chunkDoc.data?.get("memberUids") as? List<*>)?.filterIsInstance<String>() ?: emptyList()
-                        if (cCur != world.memberUids) {
-                            chunkDoc.reference.update("memberUids", world.memberUids).await()
-                        }
                     }
                 }
             }
+
+            // 3. Paginate versions and update stale manifests + deterministic chunk IDs (0 chunk reads)
+            var lastVersionDoc: DocumentSnapshot? = null
+            do {
+                var query = worldRef.collection("versions")
+                    .whereArrayContains("memberUids", uid)
+                    .orderBy("versionNumber", Query.Direction.DESCENDING)
+                    .limit(SYNC_VERSIONS_PAGE_SIZE)
+                if (lastVersionDoc != null) {
+                    query = query.startAfter(lastVersionDoc)
+                }
+                val versSnap = query.get().await()
+                for (verDoc in versSnap.documents) {
+                    val cur = (verDoc.data?.get("memberUids") as? List<*>)?.filterIsInstance<String>() ?: emptyList()
+                    if (cur != world.memberUids) {
+                        val verRef: DocumentReference = verDoc.reference
+                        ops.add { batch -> batch.update(verRef, "memberUids", world.memberUids) }
+
+                        val status = verDoc.data?.get("status") as? String ?: ""
+                        val chunkCount = (verDoc.data?.get("chunkCount") as? Number)?.toInt() ?: 0
+                        if (status == VersionStatus.COMMITTED.name && chunkCount > 0) {
+                            for (idx in 0 until chunkCount) {
+                                val chunkRef = verRef.collection("chunks").document(idx.toString())
+                                ops.add { batch -> batch.update(chunkRef, "memberUids", world.memberUids) }
+                            }
+                        }
+                    }
+                }
+                lastVersionDoc = if (versSnap.size() >= SYNC_VERSIONS_PAGE_SIZE) versSnap.documents.lastOrNull() else null
+            } while (lastVersionDoc != null)
+
+            commitChunked(ops)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -423,12 +496,16 @@ class WorldRepository(private val db: FirebaseFirestore) {
             val name = currentDisplayName()
             val leaseId = "lease_${UUID.randomUUID().toString().replace("-", "").take(16)}"
             val expiresAt = Timestamp(Date(System.currentTimeMillis() + LEASE_DURATION_MS))
-            val lockRef = db.collection("worlds")
-                .document(world.id)
-                .collection("session")
-                .document("lock")
+            val worldRef = db.collection("worlds").document(world.id)
+            val lockRef = worldRef.collection("session").document("lock")
 
             val acquired = db.runTransaction<HostLock?> { tx ->
+                val worldSnap = tx.get(worldRef)
+                val authoritativeMembers = (worldSnap.data?.get("memberUids") as? List<*>)
+                    ?.filterIsInstance<String>()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: world.memberUids
+
                 val snap = tx.get(lockRef)
                 if (!snap.exists()) {
                     tx.set(
@@ -444,7 +521,7 @@ class WorldRepository(private val db: FirebaseFirestore) {
                             "endpointPort" to 7777L,
                             "transportType" to TransportType.NONE.name,
                             "connectedPlayerUids" to emptyList<String>(),
-                            "memberUids" to world.memberUids,
+                            "memberUids" to authoritativeMembers,
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                     )
@@ -464,7 +541,6 @@ class WorldRepository(private val db: FirebaseFirestore) {
 
                 if (statusRaw == LockStatus.LOCKED.name && !isExpired) {
                     if (existingHostUid == uid) {
-                        // Idempotent renewal when the same user already holds the active lease
                         tx.update(
                             lockRef,
                             mapOf(
@@ -489,7 +565,7 @@ class WorldRepository(private val db: FirebaseFirestore) {
                             endpointPort = endpointPort.toLong(),
                             transportType = transportType.name,
                             connectedPlayerUids = existingPlayers,
-                            memberUids = world.memberUids,
+                            memberUids = authoritativeMembers,
                             expiresAt = expiresAt
                         )
                     }
@@ -512,7 +588,7 @@ class WorldRepository(private val db: FirebaseFirestore) {
                         "endpointPort" to endpointPort.coerceIn(1, 65535).toLong(),
                         "transportType" to transportType.name,
                         "connectedPlayerUids" to listOf(uid),
-                        "memberUids" to world.memberUids,
+                        "memberUids" to authoritativeMembers,
                         "acquiredAt" to FieldValue.serverTimestamp(),
                         "heartbeatAt" to FieldValue.serverTimestamp(),
                         "expiresAt" to expiresAt,
@@ -531,7 +607,7 @@ class WorldRepository(private val db: FirebaseFirestore) {
                     endpointPort = endpointPort.toLong(),
                     transportType = transportType.name,
                     connectedPlayerUids = listOf(uid),
-                    memberUids = world.memberUids,
+                    memberUids = authoritativeMembers,
                     expiresAt = expiresAt
                 )
             }.await()
@@ -627,7 +703,10 @@ class WorldRepository(private val db: FirebaseFirestore) {
     ): Result<Unit> {
         val path = "worlds/${world.id}"
         return try {
-            requireUserId()
+            val uid = requireUserId()
+            require(world.ownerUid == uid || version.uploadedByUid == uid) {
+                "Only the world owner or the member who uploaded v${version.versionNumber} can restore it."
+            }
             val lockSnap = db.collection("worlds").document(world.id)
                 .collection("session").document("lock").get().await()
             val lockStatus = lockSnap.data?.get("status") as? String ?: LockStatus.UNLOCKED.name
@@ -658,15 +737,16 @@ class WorldRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun updateWorldSettings(
-        worldId: String,
+        world: SharedWorld,
         retentionLimit: Long,
         idleTimeoutSeconds: Long,
         worldSize: WorldSize
     ): Result<Unit> {
-        val path = "worlds/$worldId"
+        val path = "worlds/${world.id}"
         return try {
-            requireUserId()
-            db.collection("worlds").document(worldId).update(
+            val uid = requireUserId()
+            require(world.ownerUid == uid) { "Only the world owner can change room policy settings." }
+            db.collection("worlds").document(world.id).update(
                 mapOf(
                     "retentionLimit" to retentionLimit.coerceIn(2L, 10L),
                     "idleTimeoutSeconds" to idleTimeoutSeconds.coerceIn(60L, 3600L),

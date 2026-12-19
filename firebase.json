@@ -2,7 +2,8 @@
   "firestore": [
     {
       "database": "ai-studio-android-terraria-f7a3aa59-069e-482d-8ea9-7738b3bb8d55",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     }
   ],
   "emulators": {

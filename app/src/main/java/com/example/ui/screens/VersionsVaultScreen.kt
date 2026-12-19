@@ -55,19 +55,27 @@ import com.example.ui.theme.SlateDim
 
 @Composable
 fun VersionsVaultScreen(
+    currentUid: String,
     selectedWorld: SharedWorld?,
     versions: List<WorldVersion>,
     hostLock: HostLock?,
     nowTickMs: Long,
     isBusy: Boolean,
+    hasMoreVersions: Boolean,
     formatRelativeTime: (Long?) -> String,
     onImportNewVersion: () -> Unit,
     onExportVersion: (WorldVersion) -> Unit,
     onRestoreVersion: (WorldVersion) -> Unit,
-    onPruneBackups: () -> Unit
+    onPruneBackups: () -> Unit,
+    onLoadMoreVersions: () -> Unit
 ) {
     val activeLock = hostLock != null && hostLock.locked && !hostLock.expiredAt(nowTickMs)
     val totalCompressedBytes = versions.sumOf { it.compressedSizeBytes }
+    val isOwner = selectedWorld?.ownerUid == currentUid
+    val hasPrunableVersions = selectedWorld != null && versions
+        .filter { it.id != selectedWorld.activeVersionId && it.parsedStatus != VersionStatus.UPLOADING }
+        .drop((selectedWorld.retentionLimit.toInt() - 1).coerceAtLeast(0))
+        .any { isOwner || it.uploadedByUid == currentUid }
 
     LazyColumn(
         modifier = Modifier
@@ -130,7 +138,7 @@ fun VersionsVaultScreen(
                     }
                     OutlinedButton(
                         onClick = onPruneBackups,
-                        enabled = selectedWorld != null && !isBusy && versions.size > 1,
+                        enabled = selectedWorld != null && !isBusy && hasPrunableVersions,
                         border = BorderStroke(1.dp, ObsidianBorder),
                         modifier = Modifier
                             .weight(1f)
@@ -246,7 +254,8 @@ fun VersionsVaultScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(stringResource(R.string.action_export_world))
                                 }
-                                if (!isActive) {
+                                val canRestore = isOwner || ver.uploadedByUid == currentUid
+                                if (!isActive && canRestore) {
                                     Button(
                                         onClick = { onRestoreVersion(ver) },
                                         enabled = !isBusy && !activeLock,
@@ -263,6 +272,22 @@ fun VersionsVaultScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if (hasMoreVersions) {
+            item {
+                OutlinedButton(
+                    onClick = onLoadMoreVersions,
+                    enabled = !isBusy,
+                    border = BorderStroke(1.dp, ObsidianBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("load_more_versions_button")
+                ) {
+                    Text("Load Older Snapshots")
                 }
             }
         }

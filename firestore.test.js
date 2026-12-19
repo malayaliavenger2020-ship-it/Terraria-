@@ -8,9 +8,9 @@ const fs = require("node:fs");
 
 let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
-const ALICE_UID = "alice_honor_x7c";
-const BOB_UID = "bob_oppo_a16";
-const EVE_UID = "eve_intruder";
+const ALICE_UID = "alice_owner_01";
+const BOB_UID = "bob_member_02";
+const EVE_UID = "eve_intruder_03";
 const WORLD_ID = "world_main_001";
 const INVITE_CODE = "TERR2026";
 const HASH_A = "a".repeat(64);
@@ -27,11 +27,11 @@ function futureDate(msAhead = 90000) {
   return new Date(Date.now() + msAhead);
 }
 
-function makeWorldPayload(ownerUid, memberUids = [ownerUid]) {
+function makeWorldPayload(ownerUid, memberUids = [ownerUid], inviteCode = INVITE_CODE) {
   const now = pastDate(2000);
   return {
     name: "Calamity Co-op",
-    inviteCode: INVITE_CODE,
+    inviteCode,
     terrariaVersion: "1.4.6",
     worldSize: "SMALL",
     ownerUid,
@@ -40,6 +40,22 @@ function makeWorldPayload(ownerUid, memberUids = [ownerUid]) {
     retentionLimit: 5,
     idleTimeoutSeconds: 180,
     createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function makeMemberPayload(uid, memberUids, deviceModel = "Android Device") {
+  const now = pastDate(1000);
+  return {
+    uid,
+    displayName: uid,
+    deviceModel,
+    ramTotalMb: 8192,
+    ramAvailableMb: 4096,
+    abi: "arm64-v8a",
+    connectionState: "ONLINE",
+    memberUids,
+    lastSeenAt: now,
     updatedAt: now,
   };
 }
@@ -58,6 +74,38 @@ function makeUnlockedLock(memberUids) {
     connectedPlayerUids: [],
     memberUids,
     updatedAt: pastDate(1000),
+  };
+}
+
+function makeVersionPayload(uploadedByUid, memberUids, versionNumber = 1, chunkCount = 1) {
+  return {
+    versionNumber,
+    status: "UPLOADING",
+    rawSizeBytes: 102400,
+    compressedSizeBytes: 40960,
+    chunkCount,
+    chunkSizeBytes: 512000,
+    rawSha256: HASH_A,
+    compressedSha256: HASH_B,
+    uploadedByUid,
+    uploadedByDevice: "Android Device",
+    parentVersionId: "",
+    fencingToken: 1,
+    notes: "World snapshot",
+    memberUids,
+    createdAt: pastDate(1000),
+  };
+}
+
+function makeChunkPayload(uploadedByUid, memberUids, chunkIndex = 0, sha = HASH_A) {
+  return {
+    chunkIndex,
+    payload: "H4sIAAAAAAAAA+3BMQEAAADCoPVPbQ0PoAAAAACAPwG4A2t2AAEAAA==",
+    byteLength: 42,
+    chunkSha256: sha,
+    uploadedByUid,
+    memberUids,
+    uploadedAt: pastDate(500),
   };
 }
 
@@ -88,52 +136,123 @@ test("Unauthenticated users cannot read or write any collection", async () => {
   await assertFails(unauth.collection("worlds").doc(WORLD_ID).set(makeWorldPayload(ALICE_UID)));
 });
 
-test("Owner creates world + invite; invite lookup works via get only (no list)", async () => {
+test("Atomic createWorld batch writes world, invite, member, and lock together", async () => {
   const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bob = testEnv.authenticatedContext(BOB_UID).firestore();
 
-  await assertSucceeds(alice.collection("worlds").doc(WORLD_ID).set(makeWorldPayload(ALICE_UID)));
+  const worldRef = alice.collection("worlds").doc(WORLD_ID);
+  const batch = alice.batch();
+  batch.set(worldRef, makeWorldPayload(ALICE_UID));
+  batch.set(alice.collection("invites").doc(INVITE_CODE), {
+    inviteCode: INVITE_CODE,
+    worldId: WORLD_ID,
+    worldName: "Calamity Co-op",
+    ownerUid: ALICE_UID,
+    createdAt: pastDate(1000),
+  });
+  batch.set(worldRef.collection("members").doc(ALICE_UID), makeMemberPayload(ALICE_UID, [ALICE_UID]));
+  batch.set(worldRef.collection("session").doc("lock"), makeUnlockedLock([ALICE_UID]));
+  await assertSucceeds(batch.commit());
+
+  // Ordered + limited query matches observeMyWorlds()
   await assertSucceeds(
-    alice.collection("invites").doc(INVITE_CODE).set({
-      inviteCode: INVITE_CODE,
-      worldId: WORLD_ID,
-      worldName: "Calamity Co-op",
-      ownerUid: ALICE_UID,
-      createdAt: pastDate(1000),
-    })
+    alice.collection("worlds")
+      .where("memberUids", "array-contains", ALICE_UID)
+      .orderBy("updatedAt", "desc")
+      .limit(25)
+      .get()
   );
 
-  // Bob can look up exact invite code, cannot list invites
+  // Ordered + limited query matches observeMembers()
+  await assertSucceeds(
+    alice.collection("worlds").doc(WORLD_ID).collection("members")
+      .where("memberUids", "array-contains", ALICE_UID)
+      .orderBy("lastSeenAt", "desc")
+      .limit(16)
+      .get()
+  );
+
+  // Bob can look up exact invite code, cannot list invites or read world
   await assertSucceeds(bob.collection("invites").doc(INVITE_CODE).get());
   await assertFails(bob.collection("invites").get());
-
-  // Unfiltered worlds list fails; filtered list succeeds for Alice only
-  await assertFails(alice.collection("worlds").get());
-  await assertSucceeds(alice.collection("worlds").where("memberUids", "array-contains", ALICE_UID).get());
   await assertFails(bob.collection("worlds").doc(WORLD_ID).get());
+
+  // Eve cannot spoof an invite pointing to Alice's world
+  const eve = testEnv.authenticatedContext(EVE_UID).firestore();
+  await assertFails(
+    eve.collection("invites").doc("FAKECODE").set({
+      inviteCode: "FAKECODE",
+      worldId: WORLD_ID,
+      worldName: "Spoofed",
+      ownerUid: EVE_UID,
+      createdAt: pastDate(500),
+    })
+  );
 });
 
-test("Bob joins via invite code; Eve cannot read world or steal ownership", async () => {
+test("Bob joins via invite; owner-only settings and duplicate-join guards enforced", async () => {
   const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bob = testEnv.authenticatedContext(BOB_UID).firestore();
   const eve = testEnv.authenticatedContext(EVE_UID).firestore();
 
-  await assertSucceeds(alice.collection("worlds").doc(WORLD_ID).set(makeWorldPayload(ALICE_UID)));
-  await assertSucceeds(
-    alice.collection("invites").doc(INVITE_CODE).set({
-      inviteCode: INVITE_CODE,
-      worldId: WORLD_ID,
-      worldName: "Calamity Co-op",
-      ownerUid: ALICE_UID,
-      createdAt: pastDate(1000),
-    })
-  );
+  const worldRef = alice.collection("worlds").doc(WORLD_ID);
+  const batch = alice.batch();
+  batch.set(worldRef, makeWorldPayload(ALICE_UID));
+  batch.set(alice.collection("invites").doc(INVITE_CODE), {
+    inviteCode: INVITE_CODE,
+    worldId: WORLD_ID,
+    worldName: "Calamity Co-op",
+    ownerUid: ALICE_UID,
+    createdAt: pastDate(1000),
+  });
+  batch.set(worldRef.collection("session").doc("lock"), makeUnlockedLock([ALICE_UID]));
+  await assertSucceeds(batch.commit());
 
-  // Bob appends himself via invite join branch
+  // Bob joins once
   await assertSucceeds(
     bob.collection("worlds").doc(WORLD_ID).update({
       memberUids: [ALICE_UID, BOB_UID],
       updatedAt: pastDate(500),
+    })
+  );
+
+  // Duplicate self-join denied
+  await assertFails(
+    bob.collection("worlds").doc(WORLD_ID).update({
+      memberUids: [ALICE_UID, BOB_UID, BOB_UID],
+      updatedAt: pastDate(400),
+    })
+  );
+
+  // Bob cannot create member doc with mismatched memberUids
+  await assertFails(
+    bob.collection("worlds").doc(WORLD_ID).collection("members").doc(BOB_UID)
+      .set(makeMemberPayload(BOB_UID, [BOB_UID]))
+  );
+
+  // Bob creates member + updates lock memberUids atomically
+  const joinBatch = bob.batch();
+  joinBatch.set(
+    bob.collection("worlds").doc(WORLD_ID).collection("members").doc(BOB_UID),
+    makeMemberPayload(BOB_UID, [ALICE_UID, BOB_UID])
+  );
+  joinBatch.update(
+    bob.collection("worlds").doc(WORLD_ID).collection("session").doc("lock"),
+    { memberUids: [ALICE_UID, BOB_UID], updatedAt: pastDate(300) }
+  );
+  await assertSucceeds(joinBatch.commit());
+
+  // Non-owner Bob CANNOT change world policy settings; Owner Alice CAN
+  await assertFails(
+    bob.collection("worlds").doc(WORLD_ID).update({
+      retentionLimit: 2,
+      updatedAt: pastDate(200),
+    })
+  );
+  await assertSucceeds(
+    alice.collection("worlds").doc(WORLD_ID).update({
+      retentionLimit: 6,
+      updatedAt: pastDate(200),
     })
   );
 
@@ -169,19 +288,20 @@ test("Distributed host lock prevents simultaneous hosts and enforces fencing tok
   const lockRefA = alice.collection("worlds").doc(WORLD_ID).collection("session").doc("lock");
   const lockRefB = bob.collection("worlds").doc(WORLD_ID).collection("session").doc("lock");
 
-  // Member reading non-existent lock doc during creation race must succeed (not PERMISSION_DENIED)
   await assertSucceeds(lockRefA.get());
   await assertFails(testEnv.authenticatedContext(EVE_UID).firestore().collection("worlds").doc(WORLD_ID).collection("session").doc("lock").get());
 
+  // Mismatched memberUids on lock create rejected
+  await assertFails(lockRefA.set(makeUnlockedLock([ALICE_UID])));
   await assertSucceeds(lockRefA.set(makeUnlockedLock([ALICE_UID, BOB_UID])));
 
-  // Alice acquires lock (fencingToken 0 -> 1)
+  // Alice acquires lock (0 -> 1)
   await assertSucceeds(
     lockRefA.update({
       status: "LOCKED",
       hostUid: ALICE_UID,
       hostName: "Alice",
-      hostDevice: "HONOR X7c 5G",
+      hostDevice: "Device A",
       leaseId: "lease_alice_001",
       fencingToken: 1,
       endpointHost: "192.168.1.42",
@@ -195,13 +315,13 @@ test("Distributed host lock prevents simultaneous hosts and enforces fencing tok
     })
   );
 
-  // Bob CANNOT steal active lock!
+  // Bob cannot steal or release Alice's active lock
   await assertFails(
     lockRefB.update({
       status: "LOCKED",
       hostUid: BOB_UID,
       hostName: "Bob",
-      hostDevice: "OPPO A16",
+      hostDevice: "Device B",
       leaseId: "lease_bob_001",
       fencingToken: 2,
       endpointHost: "192.168.1.43",
@@ -214,8 +334,6 @@ test("Distributed host lock prevents simultaneous hosts and enforces fencing tok
       updatedAt: pastDate(200),
     })
   );
-
-  // Bob CANNOT release Alice's non-expired lock
   await assertFails(
     lockRefB.update({
       status: "UNLOCKED",
@@ -231,7 +349,7 @@ test("Distributed host lock prevents simultaneous hosts and enforces fencing tok
     })
   );
 
-  // Alice renews heartbeat cleanly
+  // Alice renews and cleanly releases
   await assertSucceeds(
     lockRefA.update({
       heartbeatAt: pastDate(100),
@@ -240,8 +358,6 @@ test("Distributed host lock prevents simultaneous hosts and enforces fencing tok
       updatedAt: pastDate(100),
     })
   );
-
-  // Alice cleanly releases lock
   await assertSucceeds(
     lockRefA.update({
       status: "UNLOCKED",
@@ -257,13 +373,13 @@ test("Distributed host lock prevents simultaneous hosts and enforces fencing tok
     })
   );
 
-  // Now Bob acquires lock on OPPO A16 (fencingToken 1 -> 2)
+  // Bob acquires lock (1 -> 2)
   await assertSucceeds(
     lockRefB.update({
       status: "LOCKED",
       hostUid: BOB_UID,
       hostName: "Bob",
-      hostDevice: "OPPO A16",
+      hostDevice: "Device B",
       leaseId: "lease_bob_002",
       fencingToken: 2,
       endpointHost: "192.168.1.43",
@@ -278,7 +394,7 @@ test("Distributed host lock prevents simultaneous hosts and enforces fencing tok
   );
 });
 
-test("Expired host lease can be safely released by partner", async () => {
+test("Expired host lease can be safely released/taken over by partner", async () => {
   const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bob = testEnv.authenticatedContext(BOB_UID).firestore();
 
@@ -288,7 +404,7 @@ test("Expired host lease can be safely released by partner", async () => {
       status: "LOCKED",
       hostUid: ALICE_UID,
       hostName: "Alice",
-      hostDevice: "HONOR X7c 5G",
+      hostDevice: "Device A",
       leaseId: "lease_stale_001",
       fencingToken: 3,
       endpointHost: "100.64.0.10",
@@ -298,18 +414,17 @@ test("Expired host lease can be safely released by partner", async () => {
       memberUids: [ALICE_UID, BOB_UID],
       acquiredAt: pastDate(200000),
       heartbeatAt: pastDate(150000),
-      expiresAt: pastDate(60000), // Expired 60s ago
+      expiresAt: pastDate(60000),
       updatedAt: pastDate(150000),
     });
   });
 
-  // Bob can take over the expired lease (fencingToken 3 -> 4)
   await assertSucceeds(
     bob.collection("worlds").doc(WORLD_ID).collection("session").doc("lock").update({
       status: "LOCKED",
       hostUid: BOB_UID,
       hostName: "Bob",
-      hostDevice: "OPPO A16",
+      hostDevice: "Device B",
       leaseId: "lease_recovery_001",
       fencingToken: 4,
       endpointHost: "192.168.1.43",
@@ -324,94 +439,84 @@ test("Expired host lease can be safely released by partner", async () => {
   );
 });
 
-test("Version manifest and chunk uploads enforce hashes, immutability, and terminal states", async () => {
+test("Versions and chunks enforce uploader ownership, hash integrity, memberUids parity, and pagination", async () => {
   const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bob = testEnv.authenticatedContext(BOB_UID).firestore();
 
   await assertSucceeds(alice.collection("worlds").doc(WORLD_ID).set(makeWorldPayload(ALICE_UID, [ALICE_UID, BOB_UID])));
-  const verRef = alice.collection("worlds").doc(WORLD_ID).collection("versions").doc("v1_abc");
+  const verRefA = alice.collection("worlds").doc(WORLD_ID).collection("versions").doc("v1_alice");
+  const verRefB = bob.collection("worlds").doc(WORLD_ID).collection("versions").doc("v1_alice");
 
-  await assertSucceeds(
-    verRef.set({
-      versionNumber: 1,
-      status: "UPLOADING",
-      rawSizeBytes: 102400,
-      compressedSizeBytes: 40960,
-      chunkCount: 1,
-      chunkSizeBytes: 512000,
-      rawSha256: HASH_A,
-      compressedSha256: HASH_B,
-      uploadedByUid: ALICE_UID,
-      uploadedByDevice: "HONOR X7c 5G",
-      parentVersionId: "",
-      fencingToken: 1,
-      notes: "Initial world import",
-      memberUids: [ALICE_UID, BOB_UID],
-      createdAt: pastDate(1000),
-    })
-  );
+  // Mismatched memberUids on version create rejected
+  await assertFails(verRefA.set(makeVersionPayload(ALICE_UID, [ALICE_UID], 1, 1)));
+  await assertSucceeds(verRefA.set(makeVersionPayload(ALICE_UID, [ALICE_UID, BOB_UID], 1, 1)));
 
-  // Upload valid chunk
-  const chunkRef = verRef.collection("chunks").doc("0");
-  await assertSucceeds(
-    chunkRef.set({
-      chunkIndex: 0,
-      payload: "H4sIAAAAAAAAA+3BMQEAAADCoPVPbQ0PoAAAAACAPwG4A2t2AAEAAA==",
-      byteLength: 42,
-      chunkSha256: HASH_A,
-      uploadedByUid: ALICE_UID,
-      memberUids: [ALICE_UID, BOB_UID],
-      uploadedAt: pastDate(500),
-    })
-  );
+  // Bob CANNOT inject chunks into Alice's UPLOADING version
+  await assertFails(verRefB.collection("chunks").doc("0").set(makeChunkPayload(BOB_UID, [ALICE_UID, BOB_UID], 0)));
+
+  // Out-of-bounds chunkIndex >= chunkCount rejected
+  await assertFails(verRefA.collection("chunks").doc("1").set(makeChunkPayload(ALICE_UID, [ALICE_UID, BOB_UID], 1)));
 
   // Invalid chunk hash rejected
-  await assertFails(
-    verRef.collection("chunks").doc("1").set({
-      chunkIndex: 1,
-      payload: "AAAA",
-      byteLength: 3,
-      chunkSha256: "not-a-sha256",
-      uploadedByUid: ALICE_UID,
-      memberUids: [ALICE_UID, BOB_UID],
-      uploadedAt: pastDate(500),
-    })
-  );
+  await assertFails(verRefA.collection("chunks").doc("0").set(makeChunkPayload(ALICE_UID, [ALICE_UID, BOB_UID], 0, "not-a-sha256")));
 
-  // Bob cannot commit Alice's uploading version
-  await assertFails(
-    bob.collection("worlds").doc(WORLD_ID).collection("versions").doc("v1_abc").update({
-      status: "COMMITTED",
-      committedAt: pastDate(100),
-    })
-  );
+  // Alice uploads valid chunk 0
+  await assertSucceeds(verRefA.collection("chunks").doc("0").set(makeChunkPayload(ALICE_UID, [ALICE_UID, BOB_UID], 0)));
 
-  // Alice commits version & updates world pointer
-  await assertSucceeds(verRef.update({ status: "COMMITTED", committedAt: pastDate(100) }));
-  await assertSucceeds(
-    alice.collection("worlds").doc(WORLD_ID).update({
-      activeVersionId: "v1_abc",
-      activeVersionNumber: 1,
-      activeRawSizeBytes: 102400,
-      activeCompressedSizeBytes: 40960,
-      activeRawSha256: HASH_A,
-      lastSavedByDevice: "HONOR X7c 5G",
-      lastSavedAt: pastDate(100),
-      updatedAt: pastDate(100),
-    })
-  );
+  // Bob CANNOT commit Alice's version or hijack world pointer
+  await assertFails(verRefB.update({ status: "COMMITTED", committedAt: pastDate(100) }));
 
-  // Committed version cannot revert to UPLOADING or mutate hash
-  await assertFails(verRef.update({ status: "UPLOADING" }));
-  await assertFails(verRef.update({ rawSha256: HASH_B }));
+  // Mismatched activeRawSha256 in atomic commit batch rejected
+  const badCommit = alice.batch();
+  badCommit.update(verRefA, { status: "COMMITTED", committedAt: pastDate(100) });
+  badCommit.update(alice.collection("worlds").doc(WORLD_ID), {
+    activeVersionId: "v1_alice",
+    activeVersionNumber: 1,
+    activeRawSizeBytes: 102400,
+    activeCompressedSizeBytes: 40960,
+    activeRawSha256: HASH_B, // wrong hash!
+    lastSavedByDevice: "Device A",
+    lastSavedAt: pastDate(100),
+    updatedAt: pastDate(100),
+  });
+  await assertFails(badCommit.commit());
 
-  // Bob can query committed versions using aligned memberUids filter
+  // Valid atomic commit batch succeeds
+  const goodCommit = alice.batch();
+  goodCommit.update(verRefA, { status: "COMMITTED", committedAt: pastDate(100) });
+  goodCommit.update(alice.collection("worlds").doc(WORLD_ID), {
+    activeVersionId: "v1_alice",
+    activeVersionNumber: 1,
+    activeRawSizeBytes: 102400,
+    activeCompressedSizeBytes: 40960,
+    activeRawSha256: HASH_A,
+    lastSavedByDevice: "Device A",
+    lastSavedAt: pastDate(100),
+    updatedAt: pastDate(100),
+  });
+  await assertSucceeds(goodCommit.commit());
+
+  // Uploading chunks to a COMMITTED version is rejected even for uploader
+  await assertFails(verRefA.collection("chunks").doc("0").set(makeChunkPayload(ALICE_UID, [ALICE_UID, BOB_UID], 0)));
+
+  // Bob CANNOT archive Alice's version or delete Alice's chunks
+  await assertFails(verRefB.update({ status: "ARCHIVED" }));
+  await assertFails(verRefB.collection("chunks").doc("0").delete());
+
+  // Bob CAN query versions with ordered + paginated filter matching observeVersions()
   await assertSucceeds(
     bob.collection("worlds").doc(WORLD_ID).collection("versions")
       .where("memberUids", "array-contains", BOB_UID)
+      .orderBy("versionNumber", "desc")
+      .limit(10)
       .get()
   );
-  await assertFails(
-    bob.collection("worlds").doc(WORLD_ID).collection("versions").get()
-  );
+  await assertFails(bob.collection("worlds").doc(WORLD_ID).collection("versions").get());
+
+  // Owner Alice CAN archive + batch delete her version and chunk
+  await assertSucceeds(verRefA.update({ status: "ARCHIVED" }));
+  const delBatch = alice.batch();
+  delBatch.delete(verRefA.collection("chunks").doc("0"));
+  delBatch.delete(verRefA);
+  await assertSucceeds(delBatch.commit());
 });

@@ -124,6 +124,7 @@ class MultiDeviceCompatibilityTest {
         composeRule.setContent {
             TerrariaCloudHostTheme {
                 NetworkSettingsScreen(
+                    currentUid = "u1",
                     selectedWorld = world,
                     endpoints = listOf(
                         NetworkEndpoint("wlan0_1", "wlan0", "192.168.1.20", 7777, TransportType.LAN, "Wi-Fi LAN")
@@ -218,16 +219,19 @@ class MultiDeviceCompatibilityTest {
         composeRule.setContent {
             TerrariaCloudHostTheme {
                 VersionsVaultScreen(
+                    currentUid = "u1",
                     selectedWorld = null,
                     versions = emptyList(),
                     hostLock = null,
                     nowTickMs = System.currentTimeMillis(),
                     isBusy = false,
+                    hasMoreVersions = false,
                     formatRelativeTime = { "Never" },
                     onImportNewVersion = {},
                     onExportVersion = {},
                     onRestoreVersion = {},
-                    onPruneBackups = {}
+                    onPruneBackups = {},
+                    onLoadMoreVersions = {}
                 )
             }
         }

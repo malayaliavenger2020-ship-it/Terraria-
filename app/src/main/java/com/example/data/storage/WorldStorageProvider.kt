@@ -14,8 +14,12 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.WriteBatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -59,12 +63,34 @@ class FirestoreChunkStorageProvider(
 
     private val auth = Firebase.auth
 
+    companion object {
+        private const val CHUNK_CONCURRENCY = 4
+        private const val MAX_BATCH_OPS = 450
+    }
+
     private fun requireUserId(): String =
         auth.currentUser?.uid
             ?: throw IllegalStateException("Google Sign-In required for cloud world storage.")
 
     private fun worldsDir(): File = File(context.filesDir, "worlds").apply { mkdirs() }
     private fun stagingDir(): File = File(context.filesDir, "staging").apply { mkdirs() }
+
+    private suspend fun fetchAuthoritativeMemberUids(world: SharedWorld): List<String> {
+        val snap = db.collection("worlds").document(world.id).get().await()
+        return (snap.data?.get("memberUids") as? List<*>)
+            ?.filterIsInstance<String>()
+            ?.takeIf { it.isNotEmpty() }
+            ?: world.memberUids
+    }
+
+    private suspend fun commitChunked(operations: List<(WriteBatch) -> Unit>) {
+        if (operations.isEmpty()) return
+        for (chunk in operations.chunked(MAX_BATCH_OPS)) {
+            val batch = db.batch()
+            chunk.forEach { apply -> apply(batch) }
+            batch.commit().await()
+        }
+    }
 
     override suspend fun uploadWorldBytes(
         world: SharedWorld,
@@ -78,6 +104,7 @@ class FirestoreChunkStorageProvider(
         try {
             val uid = requireUserId()
             onProgress(TransferProgress(active = true, phaseLabel = "Compressing & hashing .wld…"))
+            val memberUids = fetchAuthoritativeMemberUids(world)
             val bundle = WorldChunkEngine.prepareWorldBundle(rawBytes)
             val versionId = "v${world.activeVersionNumber + 1}_${UUID.randomUUID().toString().take(8)}"
             val nextVersionNumber = world.activeVersionNumber + 1L
@@ -126,13 +153,14 @@ class FirestoreChunkStorageProvider(
                 "parentVersionId" to world.activeVersionId.orEmpty(),
                 "fencingToken" to fencingToken,
                 "notes" to notes.take(200),
-                "memberUids" to world.memberUids,
+                "memberUids" to memberUids,
                 "createdAt" to FieldValue.serverTimestamp()
             )
             versionRef.set(manifestPayload).await()
 
             uploadRemainingChunks(
                 world = world,
+                memberUids = memberUids,
                 pending = pending,
                 compressedBytes = bundle.compressedBytes,
                 alreadyDone = emptySet(),
@@ -167,6 +195,8 @@ class FirestoreChunkStorageProvider(
                 "Staged backup failed SHA-256 integrity check; re-import the .wld file."
             }
 
+            val memberUids = fetchAuthoritativeMemberUids(world)
+
             // Ensure manifest exists (crash may have happened before manifest creation)
             val versionRef = db.collection("worlds")
                 .document(world.id)
@@ -189,34 +219,41 @@ class FirestoreChunkStorageProvider(
                         "parentVersionId" to pending.parentVersionId,
                         "fencingToken" to pending.fencingToken,
                         "notes" to pending.notes.take(200),
-                        "memberUids" to world.memberUids,
+                        "memberUids" to memberUids,
                         "createdAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
             }
 
-            // Reconcile remote chunks matching our UID filter
-            val remoteSnap = versionRef.collection("chunks")
-                .whereArrayContains("memberUids", uid)
-                .get()
-                .await()
-            val remoteVerified = remoteSnap.documents.mapNotNull { doc ->
-                val idx = (doc.data?.get("chunkIndex") as? Number)?.toInt()
-                val hash = doc.data?.get("chunkSha256") as? String
-                if (idx != null && !hash.isNullOrBlank()) idx to hash else null
-            }.toMap()
-
-            val skipped = mutableSetOf<Int>()
-            skipped.addAll(pending.completedChunkSet())
-            for ((idx, remoteHash) in remoteVerified) {
-                val expected = WorldChunkEngine.sliceChunk(compressedBytes, idx).sha256
-                if (remoteHash.equals(expected, ignoreCase = true)) {
-                    skipped.add(idx)
+            // Only verify chunks NOT already recorded in Room (avoids re-downloading uploaded chunks)
+            val skipped = pending.completedChunkSet().toMutableSet()
+            val unconfirmed = (0 until pending.totalChunks).filter { it !in skipped }
+            if (existingManifest.exists() && unconfirmed.isNotEmpty()) {
+                for (batch in unconfirmed.chunked(CHUNK_CONCURRENCY)) {
+                    val checks = coroutineScope {
+                        batch.map { idx ->
+                            async {
+                                val doc = versionRef.collection("chunks").document(idx.toString()).get().await()
+                                val remoteHash = doc.data?.get("chunkSha256") as? String
+                                if (doc.exists() && !remoteHash.isNullOrBlank()) idx to remoteHash else null
+                            }
+                        }.awaitAll()
+                    }
+                    for (pair in checks) {
+                        if (pair != null) {
+                            val (idx, remoteHash) = pair
+                            val expected = WorldChunkEngine.sliceChunk(compressedBytes, idx).sha256
+                            if (remoteHash.equals(expected, ignoreCase = true)) {
+                                skipped.add(idx)
+                            }
+                        }
+                    }
                 }
             }
 
             uploadRemainingChunks(
                 world = world,
+                memberUids = memberUids,
                 pending = pending,
                 compressedBytes = compressedBytes,
                 alreadyDone = skipped,
@@ -234,6 +271,7 @@ class FirestoreChunkStorageProvider(
 
     private suspend fun uploadRemainingChunks(
         world: SharedWorld,
+        memberUids: List<String>,
         pending: PendingTransferEntity,
         compressedBytes: ByteArray,
         alreadyDone: Set<Int>,
@@ -275,7 +313,7 @@ class FirestoreChunkStorageProvider(
                     "byteLength" to chunk.byteLength.toLong(),
                     "chunkSha256" to chunk.sha256,
                     "uploadedByUid" to uid,
-                    "memberUids" to world.memberUids,
+                    "memberUids" to memberUids,
                     "uploadedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -336,7 +374,6 @@ class FirestoreChunkStorageProvider(
             )
         }.await()
 
-        // Promote staged raw file to verified local cache
         val cachedFile = File(worldsDir(), "${world.id}.wld")
         val stagedRaw = File(pending.localRawFilePath)
         if (stagedRaw.exists()) {
@@ -374,7 +411,7 @@ class FirestoreChunkStorageProvider(
                 parentVersionId = pending.parentVersionId,
                 fencingToken = pending.fencingToken,
                 notes = pending.notes,
-                memberUids = world.memberUids
+                memberUids = memberUids
             )
         )
     }
@@ -386,8 +423,7 @@ class FirestoreChunkStorageProvider(
     ): Result<File> = withContext(Dispatchers.IO) {
         val docPath = "worlds/${world.id}/versions/${version.id}/chunks"
         try {
-            val uid = requireUserId()
-            // Fast path: reuse verified local cache if SHA-256 matches
+            requireUserId()
             val existingCache = transferDao.getCachedWorld(world.id)
             if (existingCache != null &&
                 existingCache.versionId == version.id &&
@@ -402,36 +438,44 @@ class FirestoreChunkStorageProvider(
             }
 
             val total = version.chunkCount.toInt()
+            val chunksRef = db.collection("worlds")
+                .document(world.id)
+                .collection("versions")
+                .document(version.id)
+                .collection("chunks")
+
             val verifiedSlices = mutableListOf<Pair<Int, ByteArray>>()
             var bytesDone = 0L
 
-            for (idx in 0 until total) {
+            // Bounded parallel fetches (4 concurrent) reduce latency without spiking memory
+            for (batch in (0 until total).chunked(CHUNK_CONCURRENCY)) {
                 onProgress(
                     TransferProgress(
                         active = true,
-                        phaseLabel = "Downloading chunk ${idx + 1}/$total…",
-                        completedChunks = idx,
+                        phaseLabel = "Downloading chunks ${batch.first() + 1}–${batch.last() + 1}/$total…",
+                        completedChunks = verifiedSlices.size,
                         totalChunks = total,
                         bytesProcessed = bytesDone,
                         totalBytes = version.compressedSizeBytes
                     )
                 )
-                val snap = db.collection("worlds")
-                    .document(world.id)
-                    .collection("versions")
-                    .document(version.id)
-                    .collection("chunks")
-                    .document(idx.toString())
-                    .get()
-                    .await()
-
-                val payload = snap.data?.get("payload") as? String
-                    ?: error("Chunk $idx is missing from cloud backup.")
-                val chunkSha = snap.data?.get("chunkSha256") as? String
-                    ?: error("Chunk $idx checksum is missing.")
-                val decoded = WorldChunkEngine.decodeAndVerifyChunk(payload, chunkSha)
-                verifiedSlices.add(idx to decoded)
-                bytesDone += decoded.size.toLong()
+                val fetched = coroutineScope {
+                    batch.map { idx ->
+                        async {
+                            val snap = chunksRef.document(idx.toString()).get().await()
+                            val payload = snap.data?.get("payload") as? String
+                                ?: error("Chunk $idx is missing from cloud backup.")
+                            val chunkSha = snap.data?.get("chunkSha256") as? String
+                                ?: error("Chunk $idx checksum is missing.")
+                            val decoded = WorldChunkEngine.decodeAndVerifyChunk(payload, chunkSha)
+                            idx to decoded
+                        }
+                    }.awaitAll()
+                }
+                for (pair in fetched) {
+                    verifiedSlices.add(pair)
+                    bytesDone += pair.second.size.toLong()
+                }
             }
 
             onProgress(
@@ -473,6 +517,10 @@ class FirestoreChunkStorageProvider(
         }
     }
 
+    /**
+     * Batches archive transitions and deletes using deterministic chunk IDs ("0".."N-1")
+     * with zero chunk document reads. Respects ownership rules (world owner or uploader).
+     */
     override suspend fun pruneOldVersions(
         world: SharedWorld,
         versions: List<WorldVersion>,
@@ -481,31 +529,47 @@ class FirestoreChunkStorageProvider(
         val path = "worlds/${world.id}/versions"
         try {
             val uid = requireUserId()
-            val committedOld = versions
+            val isOwner = world.ownerUid == uid
+            val candidates = versions
                 .filter { it.id != world.activeVersionId && it.parsedStatus != VersionStatus.UPLOADING }
                 .sortedByDescending { it.versionNumber }
                 .drop((keepCount - 1).coerceAtLeast(0))
+                .filter { isOwner || it.uploadedByUid == uid }
 
-            var pruned = 0
-            for (ver in committedOld) {
+            if (candidates.isEmpty()) {
+                return@withContext Result.success(0)
+            }
+
+            // Phase 1: batch transition COMMITTED -> ARCHIVED (required by security rules before delete)
+            val archiveOps = mutableListOf<(WriteBatch) -> Unit>()
+            for (ver in candidates) {
+                if (ver.parsedStatus == VersionStatus.COMMITTED) {
+                    val verRef = db.collection("worlds")
+                        .document(world.id)
+                        .collection("versions")
+                        .document(ver.id)
+                    archiveOps.add { batch -> batch.update(verRef, "status", VersionStatus.ARCHIVED.name) }
+                }
+            }
+            commitChunked(archiveOps)
+
+            // Phase 2: batch delete deterministic chunk refs (0 reads) + version manifest
+            val deleteOps = mutableListOf<(WriteBatch) -> Unit>()
+            for (ver in candidates) {
                 val verRef = db.collection("worlds")
                     .document(world.id)
                     .collection("versions")
                     .document(ver.id)
-                if (ver.parsedStatus == VersionStatus.COMMITTED) {
-                    verRef.update("status", VersionStatus.ARCHIVED.name).await()
+                val chunkCount = ver.chunkCount.toInt().coerceAtLeast(0)
+                for (idx in 0 until chunkCount) {
+                    val chunkRef = verRef.collection("chunks").document(idx.toString())
+                    deleteOps.add { batch -> batch.delete(chunkRef) }
                 }
-                val chunksSnap = verRef.collection("chunks")
-                    .whereArrayContains("memberUids", uid)
-                    .get()
-                    .await()
-                for (doc in chunksSnap.documents) {
-                    doc.reference.delete().await()
-                }
-                verRef.delete().await()
-                pruned++
+                deleteOps.add { batch -> batch.delete(verRef) }
             }
-            Result.success(pruned)
+            commitChunked(deleteOps)
+
+            Result.success(candidates.size)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

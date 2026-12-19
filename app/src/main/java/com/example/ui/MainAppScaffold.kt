@@ -152,6 +152,7 @@ fun MainAppScaffold(currentUserId: String) {
     val members by viewModel.membersState.collectAsStateWithLifecycle()
     val hostLock by viewModel.hostLockState.collectAsStateWithLifecycle()
     val versions by viewModel.versionsState.collectAsStateWithLifecycle()
+    val hasMoreVersions by viewModel.hasMoreVersions.collectAsStateWithLifecycle()
     val pendingTransfer by viewModel.pendingTransferState.collectAsStateWithLifecycle()
     val cachedWorld by viewModel.cachedWorldState.collectAsStateWithLifecycle()
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
@@ -283,11 +284,13 @@ fun MainAppScaffold(currentUserId: String) {
                             onOpenNetworkTab = { selectedTab = AppTab.NETWORK }
                         )
                         AppTab.VERSIONS -> VersionsVaultScreen(
+                            currentUid = currentUserId,
                             selectedWorld = selectedWorld,
                             versions = versions,
                             hostLock = hostLock,
                             nowTickMs = nowTickMs,
                             isBusy = isBusy,
+                            hasMoreVersions = hasMoreVersions,
                             formatRelativeTime = viewModel::formatRelativeTime,
                             onImportNewVersion = {
                                 releaseAfterImport = false
@@ -299,13 +302,15 @@ fun MainAppScaffold(currentUserId: String) {
                                 exportWorldLauncher.launch("${baseName}_v${ver.versionNumber}.wld")
                             },
                             onRestoreVersion = viewModel::restoreVersion,
-                            onPruneBackups = viewModel::pruneOldBackups
+                            onPruneBackups = viewModel::pruneOldBackups,
+                            onLoadMoreVersions = viewModel::loadMoreVersions
                         )
                         AppTab.ARM64 -> Arm64LabScreen(
                             report = arm64Report,
                             onRunDiagnostics = viewModel::refreshDiagnostics
                         )
                         AppTab.NETWORK -> NetworkSettingsScreen(
+                            currentUid = currentUserId,
                             selectedWorld = selectedWorld,
                             endpoints = localEndpoints,
                             selectedEndpointId = selectedEndpointId,

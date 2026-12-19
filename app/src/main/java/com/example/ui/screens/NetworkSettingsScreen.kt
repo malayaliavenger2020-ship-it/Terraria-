@@ -75,6 +75,7 @@ import kotlin.math.roundToInt
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NetworkSettingsScreen(
+    currentUid: String,
     selectedWorld: SharedWorld?,
     endpoints: List<NetworkEndpoint>,
     selectedEndpointId: String?,
@@ -293,8 +294,17 @@ fun NetworkSettingsScreen(
 
         // World retention & idle timeout settings
         if (selectedWorld != null) {
+            val isWorldOwner = selectedWorld.ownerUid == currentUid
             TelemetryCard {
                 Text("Backup & Safety Policy", style = MaterialTheme.typography.titleSmall, color = CrispIce)
+                if (!isWorldOwner) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        "Only the world owner can edit room policy settings.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SlateDim
+                    )
+                }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     "Backup retention limit: ${retentionSlider.roundToInt()} versions (helps stay inside 1 GiB free tier)",
@@ -304,6 +314,7 @@ fun NetworkSettingsScreen(
                 Slider(
                     value = retentionSlider,
                     onValueChange = { retentionSlider = it },
+                    enabled = isWorldOwner,
                     valueRange = 2f..10f,
                     steps = 7
                 )
@@ -315,6 +326,7 @@ fun NetworkSettingsScreen(
                 Slider(
                     value = idleSlider,
                     onValueChange = { idleSlider = it },
+                    enabled = isWorldOwner,
                     valueRange = 60f..600f,
                     steps = 8
                 )
@@ -325,6 +337,7 @@ fun NetworkSettingsScreen(
                     WorldSize.entries.forEach { ws ->
                         FilterChip(
                             selected = selectedWorld.parsedSize == ws,
+                            enabled = isWorldOwner,
                             onClick = {
                                 onSaveWorldSettings(
                                     retentionSlider.roundToInt().toLong(),
@@ -345,12 +358,13 @@ fun NetworkSettingsScreen(
                             selectedWorld.parsedSize
                         )
                     },
+                    enabled = isWorldOwner,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
                         .testTag("save_world_settings_button")
                 ) {
-                    Text("Save Policy")
+                    Text(if (isWorldOwner) "Save Policy" else "Owner Only")
                 }
             }
         }

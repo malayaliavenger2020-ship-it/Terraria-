@@ -61,9 +61,7 @@ class WorldDashboardViewModel(
     private val transferDao = transferDb.transferDao()
     private val storageProvider = FirestoreChunkStorageProvider(
         context = appContext,
-        db = com.google.firebase.firestore.FirebaseFirestore.getInstance(
-            appContext.getString(com.example.R.string.firestore_database_id)
-        ),
+        db = repository.db,
         transferDao = transferDao
     )
 
@@ -114,10 +112,15 @@ class WorldDashboardViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
 
-    val versionsState: StateFlow<List<WorldVersion>> = _selectedWorldId
-        .flatMapLatest { worldId ->
+    private val _versionsPageLimit = MutableStateFlow(WorldRepository.VERSIONS_PAGE_SIZE)
+
+    val versionsState: StateFlow<List<WorldVersion>> = kotlinx.coroutines.flow.combine(
+        _selectedWorldId,
+        _versionsPageLimit
+    ) { worldId, limit -> worldId to limit }
+        .flatMapLatest { (worldId, limit) ->
             if (worldId.isNullOrBlank()) flowOf(emptyList())
-            else repository.observeVersions(worldId).catch { error ->
+            else repository.observeVersions(worldId, limit).catch { error ->
                 val fsErr = generateSequence(error) { it.cause }
                     .filterIsInstance<FirebaseFirestoreException>()
                     .firstOrNull()
@@ -126,6 +129,12 @@ class WorldDashboardViewModel(
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val hasMoreVersions: StateFlow<Boolean> = kotlinx.coroutines.flow.combine(
+        versionsState,
+        _versionsPageLimit
+    ) { list, limit -> list.size.toLong() >= limit }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
 
     val pendingTransferState: StateFlow<PendingTransferEntity?> = _selectedWorldId
         .flatMapLatest { worldId ->
@@ -203,7 +212,11 @@ class WorldDashboardViewModel(
                         val prevMembers = syncedWorldMemberSnapshot[current.id]
                         if (prevMembers != current.memberUids) {
                             syncedWorldMemberSnapshot = syncedWorldMemberSnapshot + (current.id to current.memberUids)
-                            repository.syncDenormalizedMemberUids(current)
+                            // Only run full member sync when membership actually changes live;
+                            // joinWorldByInvite already syncs once right after a new member joins.
+                            if (prevMembers != null) {
+                                repository.syncDenormalizedMemberUids(current)
+                            }
                             val telemetry = DeviceTelemetryCollector.collect(appContext)
                             repository.updateMyPresence(current, telemetry, ConnectionState.ONLINE)
                         }
@@ -265,7 +278,14 @@ class WorldDashboardViewModel(
     }
 
     fun selectWorld(worldId: String) {
+        if (_selectedWorldId.value != worldId) {
+            _versionsPageLimit.value = WorldRepository.VERSIONS_PAGE_SIZE
+        }
         _selectedWorldId.value = worldId
+    }
+
+    fun loadMoreVersions() {
+        _versionsPageLimit.value = (_versionsPageLimit.value + WorldRepository.VERSIONS_PAGE_SIZE).coerceAtMost(100L)
     }
 
     fun clearBanner() {
@@ -496,6 +516,7 @@ class WorldDashboardViewModel(
             val activeVerId = world.activeVersionId
             if (!activeVerId.isNullOrBlank()) {
                 val ver = versionsState.value.firstOrNull { it.id == activeVerId }
+                    ?: repository.getVersion(world.id, activeVerId).getOrNull()
                 if (ver != null) {
                     _cloudSyncStatus.value = CloudSyncStatus.DOWNLOADING
                     val dlRes = storageProvider.downloadAndVerifyVersion(
@@ -652,7 +673,7 @@ class WorldDashboardViewModel(
     fun updateWorldSettings(retentionLimit: Long, idleTimeoutSeconds: Long, size: WorldSize) {
         val world = currentWorld() ?: return
         viewModelScope.launch {
-            repository.updateWorldSettings(world.id, retentionLimit, idleTimeoutSeconds, size)
+            repository.updateWorldSettings(world, retentionLimit, idleTimeoutSeconds, size)
                 .onSuccess {
                     _bannerMessage.value = "Saved world settings (keep $retentionLimit backups, ${idleTimeoutSeconds}s idle timer)."
                 }
@@ -663,9 +684,16 @@ class WorldDashboardViewModel(
     }
 
     private suspend fun autoPruneIfNeeded(world: SharedWorld) {
+        val uid = Firebase.auth.currentUser?.uid ?: return
         val committed = versionsState.value.filter { it.parsedStatus == VersionStatus.COMMITTED }
         if (committed.size > world.retentionLimit.toInt()) {
-            storageProvider.pruneOldVersions(world, versionsState.value, world.retentionLimit.toInt())
+            val hasPrunable = committed
+                .filter { it.id != world.activeVersionId }
+                .drop((world.retentionLimit.toInt() - 1).coerceAtLeast(0))
+                .any { world.ownerUid == uid || it.uploadedByUid == uid }
+            if (hasPrunable) {
+                storageProvider.pruneOldVersions(world, versionsState.value, world.retentionLimit.toInt())
+            }
         }
     }
 
